@@ -28,6 +28,7 @@ opam exec -- dune build @bench
 opam exec -- dune build @fmt     # or `dune fmt` to rewrite in place
 python3 ../scripts/check_result_codes.py
 python3 ../scripts/check_toolchain_sync.py
+python3 ../scripts/check_core_boundary.py
 ```
 
 `dune build @doc` needs `odoc`, which (like `bisect_ppx`) does not currently
