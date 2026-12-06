@@ -14,12 +14,13 @@ are tracked in [`ocam/OCAML_REWRITE.md`](../ocam/OCAML_REWRITE.md).
 ## Generate the API reference
 
 The public interface is [`ocam/src/state_machine.mli`](../ocam/src/state_machine.mli).
-It is rendered with `odoc`, which is already declared as the package's
-documentation dependency:
+It is rendered with `odoc` on an upstream OCaml 5.2 switch (like `bisect_ppx`,
+`odoc` does not currently build on the OxCaml opam overlay, so CI builds docs
+in `.github/workflows/tb_ocaml_coverage.yml`):
 
 ```sh
 cd ocam
-opam install . --deps-only --with-doc
+opam install odoc
 opam exec -- dune build @doc
 open _build/default/_doc/_html/index.html
 ```
