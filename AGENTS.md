@@ -52,6 +52,8 @@ When the user explicitly asks to commit and push:
 
 - Run repository-native formatting, build, tests, and static checks in
   proportion to the change. Derive commands from current docs and manifests.
+- Run `python3 scripts/check_result_codes.py` when changing status types or
+  `Result_code` mappings (also enforced in CI).
 - Compare compatibility work against the pinned TigerBeetle revision.
 - Report exact checks run and any remaining blockers. Do not claim completion
   from static inspection when the real execution path can be tested.
