@@ -132,29 +132,37 @@ PARTIAL_IO_MODULES: dict[str, tuple[tuple[str, ...], bool]] = {
     "Stdlib": (("input", "output"), False),
 }
 
+_IDENT_L = r"(?<![A-Za-z0-9_'])"
+_IDENT_R = r"(?![A-Za-z0-9_'])"
 _MOD_ALT = "|".join(FORBIDDEN_MODULES)
 _MOD_PREFIX = r"(?:[A-Z][A-Za-z0-9_']*\s*\.\s*)*"
 MODULE_RE = re.compile(
     rf"""
-    \b(?:open!?|include)\s+\(?\s*{_MOD_PREFIX}(?P<open>{_MOD_ALT})\b
-    | \bmodule\s+[A-Z_][A-Za-z0-9_']*(?:\s*\([^)]*\))*(?:\s*:\s*(?:sig\b(?:(?!\bend\b).)*?\bend|[A-Za-z_][A-Za-z0-9_'.]*))?\s*=\s*(?:functor\s*\([^)]*\)\s*->\s*)*\(?\s*{_MOD_PREFIX}(?P<alias>{_MOD_ALT})\b
-    | \(\s*module\s+{_MOD_PREFIX}(?P<pack>{_MOD_ALT})\b
-    | \bmodule\s+type\s+of\s+\(?\s*{_MOD_PREFIX}(?P<mtype>{_MOD_ALT})\b
-    | \bStdlib\s*\.\s*(?P<stdlib>{_MOD_ALT})\b
-    | \b(?P<qual>{_MOD_ALT})\s*\.
+    {_IDENT_L}(?:open!?|include)\s+\(?\s*{_MOD_PREFIX}(?P<open>{_MOD_ALT}){_IDENT_R}
+    | {_IDENT_L}module\s+[A-Z_][A-Za-z0-9_']*(?:\s*\([^)]*\))*(?:\s*:\s*(?:sig{_IDENT_R}(?:(?!{_IDENT_L}end{_IDENT_R}).)*?{_IDENT_L}end{_IDENT_R}|[A-Za-z_][A-Za-z0-9_'.]*))?\s*=\s*(?:functor\s*\([^)]*\)\s*->\s*)*\(?\s*{_MOD_PREFIX}(?P<alias>{_MOD_ALT}){_IDENT_R}
+    | \(\s*module\s+{_MOD_PREFIX}(?P<pack>{_MOD_ALT}){_IDENT_R}
+    | {_IDENT_L}module\s+type\s+of\s+\(?\s*{_MOD_PREFIX}(?P<mtype>{_MOD_ALT}){_IDENT_R}
+    | {_IDENT_L}Stdlib\s*\.\s*(?P<stdlib>{_MOD_ALT}){_IDENT_R}
+    | {_IDENT_L}(?P<qual>{_MOD_ALT})\s*\.
     """,
     re.VERBOSE | re.DOTALL,
 )
 MODULE_ALIAS_DECL_RE = re.compile(
-    r"\bmodule\s+(?P<lhs>[A-Z][A-Za-z0-9_']*)(?:\s*\([^)]*\))*"
-    r"(?:\s*:\s*(?:sig\b(?:(?!\bend\b).)*?\bend|[A-Za-z_][A-Za-z0-9_'.]*))?"
-    r"\s*=\s*(?:functor\s*\([^)]*\)\s*->\s*)*\(?\s*"
+    _IDENT_L
+    + r"module\s+(?P<lhs>[A-Z][A-Za-z0-9_']*)(?:\s*\([^)]*\))*"
+    + rf"(?:\s*:\s*(?:sig{_IDENT_R}(?:(?!{_IDENT_L}end{_IDENT_R}).)*?{_IDENT_L}end{_IDENT_R}|[A-Za-z_][A-Za-z0-9_'.]*))?"
+    + r"\s*=\s*(?:functor\s*\([^)]*\)\s*->\s*)*\(?\s*"
     + _MOD_PREFIX
-    + r"(?P<rhs>[A-Z][A-Za-z0-9_']*)\b",
+    + r"(?P<rhs>[A-Z][A-Za-z0-9_']*)"
+    + _IDENT_R,
     re.DOTALL,
 )
 IO_CALL_RE = re.compile(
-    r"\b(" + "|".join(re.escape(x).replace(r"\.", r"\s*\.\s*") for x in FORBIDDEN_IO_CALLS) + r")\b"
+    _IDENT_L
+    + "("
+    + "|".join(re.escape(x).replace(r"\.", r"\s*\.\s*") for x in FORBIDDEN_IO_CALLS)
+    + ")"
+    + _IDENT_R
 )
 SHA_RE = re.compile(r"`([0-9a-f]{40})`")
 
