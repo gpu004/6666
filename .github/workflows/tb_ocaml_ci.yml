@@ -8,6 +8,7 @@ on:
       - "ocam/**"
       - "scripts/**"
       - "doc/**"
+      - "path/to/tigerbeetle"
       - "README.md"
       - "CONTRIBUTING.md"
   pull_request:
@@ -17,6 +18,7 @@ on:
       - "ocam/**"
       - "scripts/**"
       - "doc/**"
+      - "path/to/tigerbeetle"
       - "README.md"
       - "CONTRIBUTING.md"
 
@@ -56,6 +58,10 @@ jobs:
       - name: Verify toolchain pins, CI opam-exec, and doc sync
         working-directory: .
         run: python3 scripts/check_toolchain_sync.py
+
+      - name: Verify deterministic Stdlib-only core boundary and pinned submodule
+        working-directory: .
+        run: python3 scripts/check_core_boundary.py
 
       - name: Build
         run: |
