@@ -594,11 +594,7 @@ let test_failed_chain_leaves_no_index_entries () =
 let test_imported_timestamp_validation_and_precedence () =
   let imported_account ?(ledger = 1l) ?(closed = false) id timestamp =
     let base = account id in
-    { base with
-      ledger
-    ; flags = { base.flags with imported = true; closed }
-    ; timestamp
-    }
+    { base with ledger; flags = { base.flags with imported = true; closed }; timestamp }
   in
   let imported_transfer
     ?(pending = false)
@@ -689,8 +685,7 @@ let test_imported_timestamp_validation_and_precedence () =
   let bad_ledger_acct = imported_account ~ledger:0l 3 1L in
   let acct3_reg = imported_account 3 3L in
   require
-    ((List.hd (create_accounts imp_state ~timestamp:8L [ acct1 ])).status
-     = Account_exists)
+    ((List.hd (create_accounts imp_state ~timestamp:8L [ acct1 ])).status = Account_exists)
     "imported existing account should succeed with exists despite regressed timestamp";
   require
     ((List.hd (create_accounts imp_state ~timestamp:8L [ bad_ledger_acct ])).status
