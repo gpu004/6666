@@ -4,13 +4,14 @@ These instructions apply to the whole repository.
 
 ## Project
 
-- Read `README.md` first for the current layout, toolchain, dependencies, and
-  Jane Street/OxCaml library choices.
+- Read `README.md` first for the current layout, OxCaml toolchain,
+  dependencies, and Stdlib-only core boundary.
 - Treat the pinned TigerBeetle submodule as the upstream behavior reference.
   Do not edit or advance it unless explicitly requested.
-- Prefer the documented Jane Street/OxCaml stack, including Base/Core, Async,
-  Magic Trace, and the selected OxCaml tools. Keep deterministic core logic
-  independent of Async and keep wire/storage representations explicit.
+- Use the documented OxCaml toolchain (pinned OxCaml compiler and
+  `ocamlformat` with `profile=janestreet`). Keep `ocam/src/` Stdlib-only,
+  deterministic, and independent of Async (which belongs at an integration
+  boundary), and keep wire/storage representations explicit.
 - Keep the README and plan synchronized with material workflow or design
   changes.
 

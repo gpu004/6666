@@ -9,6 +9,7 @@ on:
       - "scripts/**"
       - "doc/**"
       - "path/to/tigerbeetle"
+      - "AGENTS.md"
       - "README.md"
       - "CONTRIBUTING.md"
   pull_request:
@@ -19,6 +20,7 @@ on:
       - "scripts/**"
       - "doc/**"
       - "path/to/tigerbeetle"
+      - "AGENTS.md"
       - "README.md"
       - "CONTRIBUTING.md"
 
