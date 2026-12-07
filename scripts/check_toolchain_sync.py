@@ -41,6 +41,10 @@ NEGATION_RE = re.compile(
     r"\b(?:no|not|never|avoid|without|independent\s+of|rather\s+than|instead\s+of)\b",
     re.IGNORECASE,
 )
+BOUNDARY_QUAL_RE = re.compile(
+    r"(?:\b(?:integration\s+boundary|adapter)\b|\boutside\s+(?:the\s+core\b|`?ocam/src\b))",
+    re.IGNORECASE,
+)
 
 
 def extract_ci_pins(ci_text: str) -> tuple[str | None, str | None]:
@@ -196,7 +200,11 @@ def check_doc_core_stack(root: Path) -> list[str]:
         text = path.read_text(encoding="utf-8")
         for lineno, clause in _iter_doc_clauses(text):
             match = STACK_CLAIM_RE.search(clause)
-            if match and not NEGATION_RE.search(clause[: match.end()]):
+            if (
+                match
+                and not NEGATION_RE.search(clause[: match.end()])
+                and not BOUNDARY_QUAL_RE.search(clause)
+            ):
                 errors.append(
                     f"{rel_path}:{lineno}: describes non-Stdlib stack/libraries ({match.group(0)!r}) "
                     "while ocam/src/dune is Stdlib-only. Fix: document the Stdlib-only core "
