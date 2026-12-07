@@ -98,10 +98,12 @@ let balances_are_conserved state account_ids =
        (totals (fun account -> account.credits_posted))
 ;;
 
+(* Avoids [list_size] (< 0.90) and [list_of_size] (deprecated in QCheck >= 0.90). *)
 let commands =
-  QCheck.list_of_size
-    (QCheck.Gen.int_range 0 24)
-    (QCheck.pair QCheck.bool (QCheck.int_range 0 1_000))
+  let command = QCheck.pair QCheck.bool (QCheck.int_range 0 1_000) in
+  QCheck.set_gen
+    (QCheck.Gen.list_size (QCheck.Gen.int_range 0 24) (QCheck.get_gen command))
+    (QCheck.list command)
 ;;
 
 let run_commands state commands =
