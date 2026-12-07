@@ -11,17 +11,26 @@ let is_max = U128.equal U128.max_value
 let account_flags_equal (a : account_flags) (b : account_flags) = a = b
 let transfer_flags_equal (a : transfer_flags) (b : transfer_flags) = a = b
 
-let validate_event_timestamp ~commit_timestamp ~timestamp_event ~imported ~timestamp =
+(* [execute_one] checks non-imported [= 0L] and imported [> 0L] before this runs. *)
+let resolve_imported_timestamp ~timestamp_event ~imported ~timestamp =
   if imported
-  then
-    if Int64.compare timestamp 0L <= 0 || Int64.compare timestamp timestamp_event > 0
+  then (
+    assert (Int64.compare timestamp 0L > 0);
+    if Int64.compare timestamp timestamp_event > 0
     then Error `Out_of_range
-    else if Int64.compare timestamp commit_timestamp <= 0
+    else Ok timestamp)
+  else (
+    assert (Int64.equal timestamp 0L);
+    Ok timestamp_event)
+;;
+
+let validate_event_timestamp ~commit_timestamp ~timestamp_event ~imported ~timestamp =
+  match resolve_imported_timestamp ~timestamp_event ~imported ~timestamp with
+  | Error `Out_of_range -> Error `Out_of_range
+  | Ok resolved ->
+    if imported && Int64.compare resolved commit_timestamp <= 0
     then Error `Regressed
-    else Ok timestamp
-  else if not (Int64.equal timestamp 0L)
-  then Error `Must_be_zero
-  else Ok timestamp_event
+    else Ok resolved
 ;;
 
 let create_account_one state ~timestamp_event (request : account) =
@@ -78,7 +87,6 @@ let create_account_one state ~timestamp_event (request : account) =
               ~imported:request.flags.imported
               ~timestamp:request.timestamp
           with
-          | Error `Must_be_zero -> error Account_timestamp_must_be_zero
           | Error `Out_of_range -> error Account_imported_timestamp_out_of_range
           | Error `Regressed -> error Account_imported_timestamp_must_not_regress
           | Ok timestamp ->
@@ -304,7 +312,6 @@ let post_or_void state ~timestamp_event (request : transfer) =
                   ~imported:flags.imported
                   ~timestamp:request.timestamp
               with
-              | Error `Must_be_zero -> error Transfer_timestamp_must_be_zero
               | Error `Out_of_range -> error Transfer_imported_timestamp_out_of_range
               | Error `Regressed -> error Transfer_imported_timestamp_must_not_regress
               | Ok timestamp ->
@@ -449,15 +456,12 @@ let create_transfer_one_untracked state ~timestamp_event (request : transfer) =
              else (
                let amount = effective_balancing_amount request debit credit in
                match
-                 validate_event_timestamp
-                   ~commit_timestamp:(Ledger.commit_timestamp state)
+                 resolve_imported_timestamp
                    ~timestamp_event
                    ~imported:request.flags.imported
                    ~timestamp:request.timestamp
                with
-               | Error `Must_be_zero -> error Transfer_timestamp_must_be_zero
                | Error `Out_of_range -> error Transfer_imported_timestamp_out_of_range
-               | Error `Regressed -> error Transfer_imported_timestamp_must_not_regress
                | Ok timestamp ->
                  let debit_balance =
                    if request.flags.pending
