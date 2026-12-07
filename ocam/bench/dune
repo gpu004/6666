@@ -1,6 +1,6 @@
 (executable
  (name state_machine_bench)
- (libraries tigerbeetle_state_machine unix))
+ (libraries tigerbeetle_state_machine state_machine_builders unix))
 
 (rule
  (alias bench)
