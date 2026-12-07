@@ -36,6 +36,12 @@ let test_coarse_codes () =
     (List.length (Result_code.transfer_codes Transfer_overflows_balance) > 1)
     "coarse status lists several codes";
   List.iter
+    (fun code ->
+      require
+        (Result_code.transfer_of_code code = Some Transfer_exists_with_different_request)
+        "exists_with_different_user_data_* codes decode to coarse status")
+    [ 41; 42; 43 ];
+  List.iter
     (fun status ->
       let codes = Result_code.transfer_codes status in
       require (codes <> []) "every transfer status maps to a code";

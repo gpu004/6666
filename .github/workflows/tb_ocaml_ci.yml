@@ -5,11 +5,13 @@ on:
     paths:
       - ".github/workflows/tb_ocaml_ci.yml"
       - "ocam/**"
+      - "scripts/**"
       - "README.md"
   pull_request:
     paths:
       - ".github/workflows/tb_ocaml_ci.yml"
       - "ocam/**"
+      - "scripts/**"
       - "README.md"
 
 jobs:
@@ -40,6 +42,10 @@ jobs:
 
       - name: Lint opam manifest
         run: opam lint tigerbeetle_ocaml.opam
+
+      - name: Verify Result_code parity with pinned tigerbeetle.zig
+        working-directory: .
+        run: python3 scripts/check_result_codes.py
 
       - name: Build
         run: opam exec -- dune build

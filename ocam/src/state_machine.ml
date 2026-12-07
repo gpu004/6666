@@ -867,8 +867,10 @@ let expire_pending_transfers state ~timestamp =
            Ledger.set_pending state id Expired;
            Ledger.remove_expiry state ~expires_at id;
            incr expired
-         | _ -> failwith "pending-balance invariant violated")
-      | _ -> Ledger.remove_expiry state ~expires_at id)
+         | Error `Underflow, _ | _, Error `Underflow ->
+           failwith "pending-balance invariant violated")
+      | Some (Posted | Voided | Expired), _ | None, _ | Some Pending, None ->
+        Ledger.remove_expiry state ~expires_at id)
     (Ledger.expired_before state timestamp);
   if !expired > 0 then Ledger.set_commit_timestamp state timestamp;
   !expired

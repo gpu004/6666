@@ -1,5 +1,7 @@
 (library
  (name tigerbeetle_state_machine)
  (public_name tigerbeetle_ocaml.state_machine)
+ (flags
+  (:standard -w @4))
  (instrumentation
   (backend bisect_ppx)))
