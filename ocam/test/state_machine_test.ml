@@ -591,6 +591,265 @@ let test_failed_chain_leaves_no_index_entries () =
     "index continues after rollback"
 ;;
 
+let test_imported_timestamp_validation_and_precedence () =
+  let imported_account ?(ledger = 1l) ?(closed = false) id timestamp =
+    let base = account id in
+    { base with
+      ledger
+    ; flags = { base.flags with imported = true; closed }
+    ; timestamp
+    }
+  in
+  let imported_transfer
+    ?(pending = false)
+    ?(post_pending_transfer = false)
+    ?(pending_id = U128.zero)
+    ?(timeout = 0l)
+    id
+    timestamp
+    =
+    transfer
+      ~flags:(transfer_flags ~pending ~post_pending_transfer ~imported:true ())
+      ~pending_id
+      ~timeout
+      ~timestamp
+      id
+  in
+  (* Non-imported timestamp_must_be_zero precedes exists and per-event checks. *)
+  let state = empty () in
+  ignore (create_accounts state ~timestamp:1L [ account 1; account 2 ]);
+  ignore (create_transfers state ~timestamp:3L [ transfer 10 ]);
+  let ts_acct = { (account 1) with timestamp = 1L } in
+  require
+    ((List.hd (create_accounts state ~timestamp:4L [ ts_acct ])).status
+     = Account_timestamp_must_be_zero)
+    "non-imported account timestamp check should precede exists";
+  let ts_tx = { (transfer 10) with timestamp = 1L } in
+  require
+    ((List.hd (create_transfers state ~timestamp:5L [ ts_tx ])).status
+     = Transfer_timestamp_must_be_zero)
+    "non-imported transfer timestamp check should precede exists";
+  let bad_non_imported_post =
+    transfer ~flags:(transfer_flags ~post_pending_transfer:true ()) ~timestamp:1L 11
+  in
+  require
+    ((List.hd (create_transfers state ~timestamp:6L [ bad_non_imported_post ])).status
+     = Transfer_timestamp_must_be_zero)
+    "non-imported post timestamp check should precede pending_id validation";
+  (* Imported <= 0 and >= batch_timestamp_high run in execute_one before id/exists. *)
+  let imp_state = empty () in
+  ignore
+    (create_accounts
+       imp_state
+       ~timestamp:5L
+       [ imported_account 1 1L; imported_account 2 2L ]);
+  ignore (create_transfers imp_state ~timestamp:6L [ imported_transfer 10 3L ]);
+  let acct_zero = imported_account 0 0L in
+  let acct_neg = imported_account 1 (-1L) in
+  let acct_future = imported_account 1 7L in
+  require
+    ((List.hd (create_accounts imp_state ~timestamp:7L [ acct_zero ])).status
+     = Account_imported_timestamp_out_of_range)
+    "imported zero account timestamp should precede id zero";
+  require
+    ((List.hd (create_accounts imp_state ~timestamp:7L [ acct_neg ])).status
+     = Account_imported_timestamp_out_of_range)
+    "imported negative account timestamp should precede exists";
+  require
+    ((List.hd (create_accounts imp_state ~timestamp:7L [ acct_future ])).status
+     = Account_imported_timestamp_must_not_advance)
+    "imported future account timestamp should precede exists";
+  let tx_zero = imported_transfer 0 0L in
+  let tx_neg = imported_transfer 10 (-1L) in
+  let tx_future = imported_transfer 10 7L in
+  require
+    ((List.hd (create_transfers imp_state ~timestamp:7L [ tx_zero ])).status
+     = Transfer_imported_timestamp_out_of_range)
+    "imported zero transfer timestamp should precede id zero";
+  require
+    ((List.hd (create_transfers imp_state ~timestamp:7L [ tx_neg ])).status
+     = Transfer_imported_timestamp_out_of_range)
+    "imported negative transfer timestamp should precede exists";
+  require
+    ((List.hd (create_transfers imp_state ~timestamp:7L [ tx_future ])).status
+     = Transfer_imported_timestamp_must_not_advance)
+    "imported future transfer timestamp should precede exists";
+  let zero_post = imported_transfer ~post_pending_transfer:true 11 0L in
+  let future_post = imported_transfer ~post_pending_transfer:true 11 7L in
+  require
+    ((List.hd (create_transfers imp_state ~timestamp:7L [ zero_post ])).status
+     = Transfer_imported_timestamp_out_of_range)
+    "imported zero post timestamp should precede pending_id check";
+  require
+    ((List.hd (create_transfers imp_state ~timestamp:7L [ future_post ])).status
+     = Transfer_imported_timestamp_must_not_advance)
+    "imported future post timestamp should precede pending_id check";
+  (* Account regression precedence: exists and field checks precede regression. *)
+  let acct1 = imported_account 1 1L in
+  let bad_ledger_acct = imported_account ~ledger:0l 3 1L in
+  let acct3_reg = imported_account 3 3L in
+  require
+    ((List.hd (create_accounts imp_state ~timestamp:8L [ acct1 ])).status
+     = Account_exists)
+    "imported existing account should succeed with exists despite regressed timestamp";
+  require
+    ((List.hd (create_accounts imp_state ~timestamp:8L [ bad_ledger_acct ])).status
+     = Account_ledger_must_not_be_zero)
+    "account field validation should precede imported timestamp regression";
+  require
+    ((List.hd (create_accounts imp_state ~timestamp:8L [ acct3_reg ])).status
+     = Account_imported_timestamp_must_not_regress)
+    "account imported timestamp equal to commit_timestamp should regress";
+  (* Transfer regression precedes timeout and closed; exists precedes regression. *)
+  let existing_tx = imported_transfer 10 3L in
+  require
+    ((List.hd (create_transfers imp_state ~timestamp:8L [ existing_tx ])).status
+     = Transfer_exists)
+    "imported existing transfer should succeed with exists despite regressed timestamp";
+  let closed_state = empty () in
+  ignore
+    (create_accounts
+       closed_state
+       ~timestamp:5L
+       [ imported_account ~closed:true 1 1L; imported_account 2 2L ]);
+  let reg_to = imported_transfer ~pending:true ~timeout:1l 20 2L in
+  let reg_cl = imported_transfer 21 2L in
+  let to_cl = imported_transfer ~pending:true ~timeout:1l 22 3L in
+  require
+    ((List.hd (create_transfers closed_state ~timestamp:10L [ reg_to ])).status
+     = Transfer_imported_timestamp_must_not_regress)
+    "transfer imported regression should precede imported timeout check";
+  require
+    ((List.hd (create_transfers closed_state ~timestamp:10L [ reg_cl ])).status
+     = Transfer_imported_timestamp_must_not_regress)
+    "transfer imported regression should precede account closed check";
+  require
+    ((List.hd (create_transfers closed_state ~timestamp:10L [ to_cl ])).status
+     = Transfer_imported_timeout_must_be_zero)
+    "transfer imported timeout check should precede account closed check";
+  (* Post/void regression precedence: regression precedes closed check. *)
+  let post_state = empty () in
+  ignore (create_accounts post_state ~timestamp:1L [ account 1; account 2 ]);
+  ignore
+    (create_transfers
+       post_state
+       ~timestamp:3L
+       [ transfer ~flags:(transfer_flags ~pending:true ~closing_debit:true ()) 30 ]);
+  let reg_post =
+    imported_transfer ~post_pending_transfer:true ~pending_id:(u128 30) 31 3L
+  in
+  require
+    ((List.hd (create_transfers post_state ~timestamp:10L [ reg_post ])).status
+     = Transfer_imported_timestamp_must_not_regress)
+    "post imported regression should precede account closed check";
+  let ok_post_state = empty () in
+  ignore (create_accounts ok_post_state ~timestamp:1L [ account 1; account 2 ]);
+  ignore
+    (create_transfers
+       ok_post_state
+       ~timestamp:3L
+       [ transfer ~flags:(transfer_flags ~pending:true ()) 30 ]);
+  let ok_post =
+    imported_transfer ~post_pending_transfer:true ~pending_id:(u128 30) 31 5L
+  in
+  let ok_post_result =
+    List.hd (create_transfers ok_post_state ~timestamp:10L [ ok_post ])
+  in
+  require
+    (ok_post_result.status = Transfer_created && Int64.equal ok_post_result.timestamp 5L)
+    "valid imported post should commit with its imported timestamp";
+  (* 3+ event batch with timestamp_event < timestamp < batch_timestamp_high. *)
+  let batch_acct_state = empty () in
+  let acct_results =
+    create_accounts
+      batch_acct_state
+      ~timestamp:10L
+      [ imported_account 1 11L; imported_account 2 5L; imported_account 3 6L ]
+  in
+  require
+    (List.map (fun r -> r.status) acct_results
+     = [ Account_imported_timestamp_out_of_range; Account_created; Account_created ])
+    "account timestamp between timestamp_event and batch_timestamp_high is out of range";
+  let acct_id_results =
+    create_accounts
+      batch_acct_state
+      ~timestamp:10L
+      [ imported_account 0 11L; imported_account 4 7L; imported_account 5 8L ]
+  in
+  require
+    ((List.hd acct_id_results).status = Account_id_must_not_be_zero)
+    "account id check precedes per-event timestamp_event bound";
+  let batch_tx_state = empty () in
+  ignore (create_accounts batch_tx_state ~timestamp:1L [ account 1; account 2 ]);
+  let tx_results =
+    create_transfers
+      batch_tx_state
+      ~timestamp:10L
+      [ imported_transfer 40 11L; imported_transfer 41 5L; imported_transfer 42 6L ]
+  in
+  require
+    (List.map (fun r -> r.status) tx_results
+     = [ Transfer_imported_timestamp_out_of_range; Transfer_created; Transfer_created ])
+    "transfer timestamp between timestamp_event and batch_timestamp_high is out of range";
+  let tx_timeout_results =
+    create_transfers
+      closed_state
+      ~timestamp:10L
+      [ imported_transfer ~pending:true ~timeout:1l 50 11L
+      ; imported_transfer 51 5L
+      ; imported_transfer 52 6L
+      ]
+  in
+  require
+    ((List.hd tx_timeout_results).status = Transfer_imported_timeout_must_be_zero)
+    "transfer imported timeout check precedes per-event timestamp_event bound";
+  let tx_closed_results =
+    create_transfers
+      closed_state
+      ~timestamp:10L
+      [ imported_transfer 53 11L; imported_transfer 54 5L; imported_transfer 55 6L ]
+  in
+  require
+    ((List.hd tx_closed_results).status = Transfer_account_already_closed)
+    "transfer closed check precedes per-event timestamp_event bound";
+  let batch_post_state = empty () in
+  ignore (create_accounts batch_post_state ~timestamp:1L [ account 1; account 2 ]);
+  ignore
+    (create_transfers
+       batch_post_state
+       ~timestamp:3L
+       [ transfer ~flags:(transfer_flags ~pending:true ()) 60 ]);
+  let post_results =
+    create_transfers
+      batch_post_state
+      ~timestamp:10L
+      [ imported_transfer ~post_pending_transfer:true ~pending_id:(u128 60) 61 11L
+      ; imported_transfer 62 5L
+      ; imported_transfer 63 6L
+      ]
+  in
+  require
+    (List.map (fun r -> r.status) post_results
+     = [ Transfer_imported_timestamp_out_of_range; Transfer_created; Transfer_created ])
+    "post timestamp between timestamp_event and batch_timestamp_high is out of range";
+  let exp_post_state = empty () in
+  ignore (create_accounts exp_post_state ~timestamp:1L [ account 1; account 2 ]);
+  ignore
+    (create_transfers
+       exp_post_state
+       ~timestamp:3L
+       [ transfer ~flags:(transfer_flags ~pending:true ()) ~timeout:1l 70 ]);
+  let exp_regressed_post =
+    imported_transfer ~post_pending_transfer:true ~pending_id:(u128 70) 71 3L
+  in
+  let exp_results =
+    create_transfers exp_post_state ~timestamp:2_000_000_003L [ exp_regressed_post ]
+  in
+  require
+    ((List.hd exp_results).status = Transfer_pending_transfer_expired)
+    "pending expiry precedes imported timestamp regression in post_or_void"
+;;
+
 let () =
   test_single_phase ();
   test_pending_post_and_void ();
@@ -601,5 +860,6 @@ let () =
   test_timeout_validation_and_closing_expiry ();
   test_post_pending_retry_and_balance_history ();
   test_failed_chain_leaves_no_index_entries ();
+  test_imported_timestamp_validation_and_precedence ();
   print_endline "state_machine equivalence scenarios: ok"
 ;;
