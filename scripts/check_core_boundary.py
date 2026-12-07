@@ -425,8 +425,10 @@ def _find_matching_block_bounds(text: str, start_pos: int) -> tuple[int, int]:
     return len(text), len(text)
 
 
-def _find_let_expr_scope_end(text: str, start_pos: int) -> int:
-    """Return end index of the expression body following `let open/module ... in`."""
+def _find_let_expr_scope_end(
+    text: str, start_pos: int, *, stop_at_and: bool = True
+) -> int:
+    """Return end index of the expression body following `let open/module ... in` or a let RHS."""
     tokens = list(_SCOPE_TOKEN_RE.finditer(text, start_pos))
     depth = 0
     let_depth = 0
@@ -450,7 +452,10 @@ def _find_let_expr_scope_end(text: str, start_pos: int) -> int:
                 if let_depth == 0:
                     return match.start()
                 let_depth -= 1
-            elif tok in ("and", "external", "val", "class") and let_depth == 0:
+            elif tok == "and" and let_depth == 0:
+                if stop_at_and:
+                    return match.start()
+            elif tok in ("external", "val", "class") and let_depth == 0:
                 return match.start()
             elif (
                 tok in ("type", "exception", "module", "open", "include")
@@ -459,6 +464,35 @@ def _find_let_expr_scope_end(text: str, start_pos: int) -> int:
             ):
                 return match.start()
     return len(text)
+
+
+def _find_enclosing_let_rec_eq(text: str, and_pos: int) -> int | None:
+    """If `and` at and_pos belongs to a `let rec` group, return the position of its first `=`."""
+    tokens = list(_SCOPE_TOKEN_RE.finditer(text, 0, and_pos))
+    depth = 0
+    in_depth = 0
+    for match in reversed(tokens):
+        tok = match.group(0)
+        if tok in (")", "]", "}", "end"):
+            depth += 1
+        elif tok in ("(", "[", "{", "begin", "struct", "sig", "object"):
+            if depth == 0:
+                return None
+            depth -= 1
+        elif depth == 0:
+            if tok == "in":
+                in_depth += 1
+            elif tok == "let":
+                if in_depth > 0:
+                    in_depth -= 1
+                    continue
+                if re.match(rf"let\s+rec{_IDENT_R}", text[match.start() :]):
+                    return _find_eq_at_depth0(text, match.end())
+                return None
+            elif tok in (";;", "type", "exception", "external", "val", "class", "module"):
+                if in_depth == 0:
+                    return None
+    return None
 
 
 def _find_matching_in_end(text: str, start_pos: int) -> int | None:
@@ -663,21 +697,32 @@ class _ModuleEnv:
             if kw == "val":
                 continue
             decl_pos = match.start()
+            is_rec = bool(re.match(r"let\s+rec$", kw))
+            rec_eq_pos = (
+                _find_enclosing_let_rec_eq(cleaned, decl_pos) if kw == "and" else None
+            )
+            if rec_eq_pos is not None:
+                is_rec = True
+            eq_pos = _find_eq_at_depth0(cleaned, match.end())
             in_end = _find_matching_in_end(cleaned, match.end())
             if in_end is not None:
-                scope_start = in_end
-                scope_end = _find_let_expr_scope_end(cleaned, scope_start)
+                if is_rec and (rec_eq_pos is not None or eq_pos is not None):
+                    scope_start = (rec_eq_pos if rec_eq_pos is not None else eq_pos) + 1  # type: ignore[operator]
+                else:
+                    scope_start = in_end
+                scope_end = _find_let_expr_scope_end(cleaned, in_end)
                 self.value_defs.append(
                     _ValueDef(name, name_pos, decl_pos, scope_start, scope_end, True)
                 )
                 continue
-            eq_pos = _find_eq_at_depth0(cleaned, match.end())
             if eq_pos is None:
                 continue
-            if re.match(r"let\s+rec$", kw):
-                scope_start = eq_pos + 1
+            if is_rec:
+                scope_start = (rec_eq_pos if rec_eq_pos is not None else eq_pos) + 1
             else:
-                scope_start = _find_let_expr_scope_end(cleaned, eq_pos + 1)
+                scope_start = _find_let_expr_scope_end(
+                    cleaned, eq_pos + 1, stop_at_and=False
+                )
             scope_end = _find_block_scope_end(cleaned, match.end())
             self.value_defs.append(
                 _ValueDef(name, name_pos, decl_pos, scope_start, scope_end, False)
