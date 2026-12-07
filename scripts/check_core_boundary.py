@@ -34,18 +34,9 @@ FORBIDDEN_MODULES = (
 )
 
 FORBIDDEN_IO_CALLS = (
-    "Printf.printf",
-    "Printf.eprintf",
-    "Printf.fprintf",
-    "Format.printf",
-    "Format.eprintf",
-    "Format.std_formatter",
-    "Format.err_formatter",
     "Stdlib.stdin",
     "Stdlib.stdout",
     "Stdlib.stderr",
-    "Stdlib.input",
-    "Stdlib.output",
     "stdin",
     "stdout",
     "stderr",
@@ -104,17 +95,63 @@ FORBIDDEN_IO_CALLS = (
     "read_float_opt",
 )
 
+# Modules that provide pure formatting/utilities alongside I/O functions:
+# map module name -> (forbidden_members, allow_unqualified_when_opened).
+PARTIAL_IO_MODULES: dict[str, tuple[tuple[str, ...], bool]] = {
+    "Printf": (("printf", "eprintf", "fprintf", "kfprintf"), True),
+    "Format": (
+        (
+            "printf",
+            "eprintf",
+            "fprintf",
+            "kfprintf",
+            "std_formatter",
+            "err_formatter",
+            "get_std_formatter",
+            "get_err_formatter",
+            "formatter_of_out_channel",
+            "synchronized_formatter_of_out_channel",
+            "set_formatter_out_channel",
+            "pp_set_formatter_out_channel",
+            "print_flush",
+            "print_bool",
+            "print_space",
+            "print_cut",
+            "print_break",
+            "print_custom_break",
+            "print_as",
+            "print_substring",
+            "print_substring_as",
+            "print_if_newline",
+            "force_newline",
+            "print_tab",
+            "print_tbreak",
+        ),
+        True,
+    ),
+    "Stdlib": (("input", "output"), False),
+}
+
 _MOD_ALT = "|".join(FORBIDDEN_MODULES)
+_MOD_PREFIX = r"(?:[A-Z][A-Za-z0-9_']*\s*\.\s*)*"
 MODULE_RE = re.compile(
     rf"""
-    \b(?:open!?|include)\s+\(?\s*(?:Stdlib\s*\.\s*)?(?P<open>{_MOD_ALT})\b
-    | \bmodule\s+[A-Z_][A-Za-z0-9_']*(?:\s*\([^)]*\))*(?:\s*:\s*(?:sig\b(?:(?!\bend\b).)*?\bend|[A-Za-z_][A-Za-z0-9_'.]*))?\s*=\s*(?:functor\s*\([^)]*\)\s*->\s*)*\(?\s*(?:Stdlib\s*\.\s*)?(?P<alias>{_MOD_ALT})\b
-    | \(\s*module\s+(?:Stdlib\s*\.\s*)?(?P<pack>{_MOD_ALT})\b
-    | \bmodule\s+type\s+of\s+\(?\s*(?:Stdlib\s*\.\s*)?(?P<mtype>{_MOD_ALT})\b
+    \b(?:open!?|include)\s+\(?\s*{_MOD_PREFIX}(?P<open>{_MOD_ALT})\b
+    | \bmodule\s+[A-Z_][A-Za-z0-9_']*(?:\s*\([^)]*\))*(?:\s*:\s*(?:sig\b(?:(?!\bend\b).)*?\bend|[A-Za-z_][A-Za-z0-9_'.]*))?\s*=\s*(?:functor\s*\([^)]*\)\s*->\s*)*\(?\s*{_MOD_PREFIX}(?P<alias>{_MOD_ALT})\b
+    | \(\s*module\s+{_MOD_PREFIX}(?P<pack>{_MOD_ALT})\b
+    | \bmodule\s+type\s+of\s+\(?\s*{_MOD_PREFIX}(?P<mtype>{_MOD_ALT})\b
     | \bStdlib\s*\.\s*(?P<stdlib>{_MOD_ALT})\b
     | \b(?P<qual>{_MOD_ALT})\s*\.
     """,
     re.VERBOSE | re.DOTALL,
+)
+MODULE_ALIAS_DECL_RE = re.compile(
+    r"\bmodule\s+(?P<lhs>[A-Z][A-Za-z0-9_']*)(?:\s*\([^)]*\))*"
+    r"(?:\s*:\s*(?:sig\b(?:(?!\bend\b).)*?\bend|[A-Za-z_][A-Za-z0-9_'.]*))?"
+    r"\s*=\s*(?:functor\s*\([^)]*\)\s*->\s*)*\(?\s*"
+    + _MOD_PREFIX
+    + r"(?P<rhs>[A-Z][A-Za-z0-9_']*)\b",
+    re.DOTALL,
 )
 IO_CALL_RE = re.compile(
     r"\b(" + "|".join(re.escape(x).replace(r"\.", r"\s*\.\s*") for x in FORBIDDEN_IO_CALLS) + r")\b"
@@ -257,6 +294,62 @@ def check_core_sources(root: Path) -> list[str]:
         for match in IO_CALL_RE.finditer(cleaned):
             ident = re.sub(r"\s+", "", match.group(1))
             lineno = cleaned.count("\n", 0, match.start(1)) + 1
+            errors.append(
+                f"{rel}:{lineno}: calls forbidden I/O primitive `{ident}` inside deterministic core. "
+                "Fix: remove I/O from ocam/src/ and return structured values instead."
+            )
+        errors.extend(_check_partial_io_modules(rel, cleaned))
+    return errors
+
+
+def _check_partial_io_modules(rel: Path, cleaned: str) -> list[str]:
+    """Check I/O members of partially-allowed modules (e.g. Printf/Format) across aliases and opens."""
+    alias_pairs = [
+        (m.group("lhs"), m.group("rhs")) for m in MODULE_ALIAS_DECL_RE.finditer(cleaned)
+    ]
+    errors: list[str] = []
+    for mod_name, (members, allow_unqualified) in PARTIAL_IO_MODULES.items():
+        aliases = {mod_name}
+        changed = True
+        while changed:
+            changed = False
+            for lhs, rhs in alias_pairs:
+                if rhs in aliases and lhs not in aliases:
+                    aliases.add(lhs)
+                    changed = True
+
+        alias_alt = "|".join(re.escape(a) for a in sorted(aliases, key=len, reverse=True))
+        is_opened = allow_unqualified and bool(
+            re.search(
+                rf"\b(?:open!?|include)\s+\(?\s*{_MOD_PREFIX}(?:{alias_alt})\b"
+                rf"|\b(?:{alias_alt})\s*\.\s*[\(\[\{{]",
+                cleaned,
+                re.DOTALL,
+            )
+        )
+        member_alt = "|".join(re.escape(m) for m in members)
+        call_re = re.compile(
+            rf"\b(?:(?P<mod>[A-Z][A-Za-z0-9_']*)\s*\.\s*)?(?P<fn>{member_alt})\b"
+        )
+        for match in call_re.finditer(cleaned):
+            mod = match.group("mod")
+            fn = match.group("fn")
+            if mod is not None:
+                if mod not in aliases:
+                    continue
+                ident = f"{mod}.{fn}"
+                lineno = cleaned.count("\n", 0, match.start("fn")) + 1
+            else:
+                if not is_opened:
+                    continue
+                # Skip field projections or qualified accesses through unrelated modules (e.g. x.printf).
+                prev_idx = match.start("fn") - 1
+                while prev_idx >= 0 and cleaned[prev_idx].isspace():
+                    prev_idx -= 1
+                if prev_idx >= 0 and cleaned[prev_idx] == ".":
+                    continue
+                ident = f"{fn} (via opened {mod_name})"
+                lineno = cleaned.count("\n", 0, match.start("fn")) + 1
             errors.append(
                 f"{rel}:{lineno}: calls forbidden I/O primitive `{ident}` inside deterministic core. "
                 "Fix: remove I/O from ocam/src/ and return structured values instead."
