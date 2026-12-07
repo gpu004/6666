@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 DOC_FILES = (
+    "AGENTS.md",
     "README.md",
     "CONTRIBUTING.md",
     "doc/README.md",
@@ -25,6 +26,24 @@ BARE_OPAM_TOOL_RE = re.compile(
     r"(?:^|[;&|(]\s*)(?:(?:if|then|elif|else|do|!)\s+)*"
     r"(?:[A-Z_][A-Z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S+)\s+)*"
     r"(dune|ocamlformat|bisect-ppx-report)\b"
+)
+
+CLAUSE_SEP_RE = re.compile(r"(?:\n\s*\n|\n(?=\s*(?:[-*]|#+)\s)|[.!?;](?:\s|$))")
+STACK_CLAIM_RE = re.compile(
+    r"(?:"
+    r"(?i:\b(?:prefer|use[sd]?|using|built\s+(?:on|with)|depends?\s+on|stack|libraries)\b)"
+    r".*?\b(?:Base\s*/\s*Core|Base|Core|Async)\b"
+    r"|"
+    r"\bBase\s*/\s*Core\b"
+    r")"
+)
+NEGATION_RE = re.compile(
+    r"\b(?:no|not|never|avoid|without|independent\s+of|rather\s+than|instead\s+of)\b",
+    re.IGNORECASE,
+)
+BOUNDARY_QUAL_RE = re.compile(
+    r"(?:\b(?:integration\s+boundary|adapter)\b|\boutside\s+(?:the\s+core\b|`?ocam/src\b))",
+    re.IGNORECASE,
 )
 
 
@@ -141,6 +160,59 @@ def check_opam_and_dune_project(root: Path) -> list[str]:
     return errors
 
 
+def _iter_doc_clauses(text: str) -> list[tuple[int, str]]:
+    """Split markdown prose into (start_lineno, normalized_clause) pairs."""
+    clauses: list[tuple[int, str]] = []
+    pos = 0
+    for sep in CLAUSE_SEP_RE.finditer(text):
+        chunk = text[pos : sep.start()]
+        stripped = chunk.lstrip()
+        if stripped:
+            offset = pos + (len(chunk) - len(stripped))
+            lineno = text.count("\n", 0, offset) + 1
+            clauses.append((lineno, " ".join(stripped.split())))
+        pos = sep.end()
+    tail = text[pos:]
+    stripped = tail.lstrip()
+    if stripped:
+        offset = pos + (len(tail) - len(stripped))
+        lineno = text.count("\n", 0, offset) + 1
+        clauses.append((lineno, " ".join(stripped.split())))
+    return clauses
+
+
+def check_doc_core_stack(root: Path) -> list[str]:
+    """Ensure docs do not claim Base/Core/Async as the core stack while ocam/src is Stdlib-only."""
+    src_dune = root / "ocam/src/dune"
+    if not src_dune.is_file():
+        return []
+    dune_text = "\n".join(
+        line.split(";", 1)[0] for line in src_dune.read_text(encoding="utf-8").splitlines()
+    )
+    if re.search(r"\(\s*libraries\b", dune_text):
+        return []
+
+    errors: list[str] = []
+    for rel_path in DOC_FILES:
+        path = root / rel_path
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        for lineno, clause in _iter_doc_clauses(text):
+            match = STACK_CLAIM_RE.search(clause)
+            if (
+                match
+                and not NEGATION_RE.search(clause[: match.end()])
+                and not BOUNDARY_QUAL_RE.search(clause)
+            ):
+                errors.append(
+                    f"{rel_path}:{lineno}: describes non-Stdlib stack/libraries ({match.group(0)!r}) "
+                    "while ocam/src/dune is Stdlib-only. Fix: document the Stdlib-only core "
+                    "boundary (keep Async at an integration boundary outside ocam/src/)."
+                )
+    return errors
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -230,6 +302,9 @@ def main() -> int:
 
     # Check dune-project vs generated tigerbeetle_ocaml.opam manifest fields.
     errors.extend(check_opam_and_dune_project(root))
+
+    # Check that docs do not describe Base/Core/Async as the core stack while ocam/src is Stdlib-only.
+    errors.extend(check_doc_core_stack(root))
 
     if errors:
         print("Toolchain & doc sync check FAILED:", file=sys.stderr)
