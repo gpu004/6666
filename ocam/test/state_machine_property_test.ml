@@ -99,7 +99,7 @@ let balances_are_conserved state account_ids =
 ;;
 
 let commands =
-  QCheck.list_size
+  QCheck.list_of_size
     (QCheck.Gen.int_range 0 24)
     (QCheck.pair QCheck.bool (QCheck.int_range 0 1_000))
 ;;
