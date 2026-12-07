@@ -147,14 +147,22 @@ MODULE_RE = re.compile(
     """,
     re.VERBOSE | re.DOTALL,
 )
-MODULE_ALIAS_DECL_RE = re.compile(
+MODULE_DEF_HEADER_RE = re.compile(
     _IDENT_L
-    + r"module\s+(?P<lhs>[A-Z][A-Za-z0-9_']*)(?:\s*\([^)]*\))*"
+    + r"module\s+(?:rec\s+)?"
+    + r"(?P<lhs>[A-Z][A-Za-z0-9_']*)(?:\s*\([^)]*\))*"
     + rf"(?:\s*:\s*(?:sig{_IDENT_R}(?:(?!{_IDENT_L}end{_IDENT_R}).)*?{_IDENT_L}end{_IDENT_R}|[A-Za-z_][A-Za-z0-9_'.]*))?"
-    + r"\s*=\s*(?:functor\s*\([^)]*\)\s*->\s*)*\(?\s*"
-    + _MOD_PREFIX
-    + r"(?P<rhs>[A-Z][A-Za-z0-9_']*)"
+    + r"\s*=\s*",
+    re.DOTALL,
+)
+_MODULE_ALIAS_RHS_RE = re.compile(
+    r"(?:functor\s*\([^)]*\)\s*->\s*)*(?P<lparen>\()?\s*"
+    + r"(?P<path>[A-Z][A-Za-z0-9_']*(?:\s*\.\s*[A-Z][A-Za-z0-9_']*)*)"
     + _IDENT_R,
+    re.DOTALL,
+)
+_MODULE_STRUCT_RHS_RE = re.compile(
+    r"(?:functor\s*\([^)]*\)\s*->\s*)*\s*(?P<struct>struct)" + _IDENT_R,
     re.DOTALL,
 )
 IO_CALL_RE = re.compile(
@@ -369,8 +377,22 @@ def _let_has_matching_in(tokens: list[re.Match[str]], idx: int) -> bool:
     return False
 
 
-def _find_let_open_scope_end(text: str, start_pos: int) -> int:
-    """Return end index of the expression body following `let open M in`."""
+def _find_matching_block_end(text: str, start_pos: int) -> int:
+    """Return index just past the closing delimiter matching the block opener at start_pos."""
+    depth = 0
+    for match in _SCOPE_TOKEN_RE.finditer(text, start_pos):
+        tok = match.group(0)
+        if tok in ("(", "[", "{", "begin", "struct", "sig", "object"):
+            depth += 1
+        elif tok in (")", "]", "}", "end"):
+            depth -= 1
+            if depth == 0:
+                return match.end()
+    return len(text)
+
+
+def _find_let_expr_scope_end(text: str, start_pos: int) -> int:
+    """Return end index of the expression body following `let open/module ... in`."""
     tokens = list(_SCOPE_TOKEN_RE.finditer(text, start_pos))
     depth = 0
     let_depth = 0
@@ -405,92 +427,216 @@ def _find_let_open_scope_end(text: str, start_pos: int) -> int:
     return len(text)
 
 
-def _find_open_spans(cleaned: str, alias_alt: str) -> list[tuple[int, int]]:
-    """Return lexical (start, end) spans where any alias in alias_alt is opened."""
-    spans: list[tuple[int, int]] = []
+def _find_matching_in_end(text: str, start_pos: int) -> int | None:
+    """Return index just past the matching `in` at depth 0 starting from start_pos."""
+    depth = 0
+    let_depth = 0
+    for match in _SCOPE_TOKEN_RE.finditer(text, start_pos):
+        tok = match.group(0)
+        if tok in ("(", "[", "{", "begin", "struct", "sig", "object"):
+            depth += 1
+        elif tok in (")", "]", "}", "end"):
+            if depth == 0:
+                return None
+            depth -= 1
+        elif depth == 0:
+            if tok == "let":
+                let_depth += 1
+            elif tok == "in":
+                if let_depth == 0:
+                    return match.end()
+                let_depth -= 1
+            elif tok == ";;":
+                return None
+    return None
+
+
+def _collect_module_bindings(
+    cleaned: str,
+) -> list[tuple[str, tuple[str, ...] | None, int, int, int]]:
+    """Collect module bindings as (lhs, rhs_path_or_None, decl_pos, scope_start, scope_end)."""
+    bindings: list[tuple[str, tuple[str, ...] | None, int, int, int]] = []
+    for match in MODULE_DEF_HEADER_RE.finditer(cleaned):
+        lhs = match.group("lhs")
+        decl_pos = match.start()
+        rhs_start = match.end()
+        prefix = cleaned[:decl_pos].rstrip()
+        is_let_module = bool(re.search(rf"{_IDENT_L}let$", prefix))
+
+        rhs_parts: tuple[str, ...] | None = None
+        rhs_end = rhs_start
+        alias_match = _MODULE_ALIAS_RHS_RE.match(cleaned, rhs_start)
+        if alias_match is not None:
+            after_path = alias_match.end()
+            # Functor applications such as `Map.Make(Int)` define a fresh module, not an alias.
+            next_nonspace = re.match(r"\s*(\S)?", cleaned[after_path:])
+            next_ch = next_nonspace.group(1) if next_nonspace else None
+            if next_ch != "(":
+                rhs_parts = tuple(p.strip() for p in alias_match.group("path").split("."))
+                rhs_end = after_path
+                if alias_match.group("lparen"):
+                    close_paren = re.match(r"\s*\)", cleaned[rhs_end:])
+                    if close_paren is not None:
+                        rhs_end += close_paren.end()
+        if rhs_parts is None:
+            struct_match = _MODULE_STRUCT_RHS_RE.match(cleaned, rhs_start)
+            if struct_match is not None:
+                rhs_end = _find_matching_block_end(cleaned, struct_match.start("struct"))
+            elif rhs_start < len(cleaned) and cleaned[rhs_start] == "(":
+                rhs_end = _find_matching_delim(cleaned, rhs_start)
+
+        if is_let_module:
+            in_end = _find_matching_in_end(cleaned, rhs_end)
+            if in_end is not None:
+                scope_start = in_end
+                scope_end = _find_let_expr_scope_end(cleaned, scope_start)
+                bindings.append((lhs, rhs_parts, decl_pos, scope_start, scope_end))
+                continue
+        scope_start = rhs_end
+        scope_end = _find_block_scope_end(cleaned, scope_start)
+        bindings.append((lhs, rhs_parts, decl_pos, scope_start, scope_end))
+    return bindings
+
+
+def _resolve_module_path(
+    path: tuple[str, ...],
+    pos: int,
+    bindings: list[tuple[str, tuple[str, ...] | None, int, int, int]],
+    _depth: int = 0,
+) -> str | None:
+    """Resolve a module path at source position `pos` using lexically active bindings."""
+    if not path or _depth > 16:
+        return None
+    if len(path) >= 2:
+        prefix_resolved = _resolve_module_path(path[:-1], pos, bindings, _depth + 1)
+        if prefix_resolved == "Stdlib":
+            return path[-1]
+        return None
+
+    cur = path[0]
+    active = [b for b in bindings if b[0] == cur and b[3] <= pos < b[4]]
+    if not active:
+        return cur
+    _, rhs_parts, decl_pos, _, _ = max(active, key=lambda b: b[3])
+    if rhs_parts is None:
+        return None
+    return _resolve_module_path(rhs_parts, decl_pos, bindings, _depth + 1)
+
+
+def _find_open_spans(
+    cleaned: str,
+    bindings: list[tuple[str, tuple[str, ...] | None, int, int, int]],
+) -> dict[str, list[tuple[int, int]]]:
+    """Return lexical (start, end) open spans per allow_unqualified partial-IO module."""
+    spans: dict[str, list[tuple[int, int]]] = {
+        mod_name: []
+        for mod_name, (_, allow_unqualified) in PARTIAL_IO_MODULES.items()
+        if allow_unqualified
+    }
+
     local_open_re = re.compile(
-        rf"(?<![A-Za-z0-9_'])(?:{alias_alt})\s*\.\s*(?P<delim>[\(\[\{{])"
+        _IDENT_L
+        + r"(?P<path>[A-Z][A-Za-z0-9_']*(?:\s*\.\s*[A-Z][A-Za-z0-9_']*)*)"
+        + r"\s*\.\s*(?P<delim>[\(\[\{])"
     )
     for match in local_open_re.finditer(cleaned):
-        open_pos = match.start("delim")
-        spans.append((open_pos, _find_matching_delim(cleaned, open_pos)))
+        path = tuple(p.strip() for p in match.group("path").split("."))
+        resolved = _resolve_module_path(path, match.start(), bindings)
+        if resolved in spans:
+            open_pos = match.start("delim")
+            spans[resolved].append((open_pos, _find_matching_delim(cleaned, open_pos)))
 
     open_re = re.compile(
-        rf"(?<![A-Za-z0-9_'])(?P<kw>open!?|include)\s+(?P<lparen>\()?\s*{_MOD_PREFIX}(?:{alias_alt})(?![A-Za-z0-9_'])",
+        _IDENT_L
+        + r"(?P<kw>open!?|include)\s+(?P<lparen>\()?\s*"
+        + r"(?P<path>[A-Z][A-Za-z0-9_']*(?:\s*\.\s*[A-Z][A-Za-z0-9_']*)*)"
+        + _IDENT_R,
         re.DOTALL,
     )
     for match in open_re.finditer(cleaned):
+        path = tuple(p.strip() for p in match.group("path").split("."))
+        resolved = _resolve_module_path(path, match.start(), bindings)
+        if resolved not in spans:
+            continue
         kw = match.group("kw")
         prefix = cleaned[: match.start()].rstrip()
-        is_let_open = kw.startswith("open") and bool(
-            re.search(r"(?<![A-Za-z0-9_'])let$", prefix)
-        )
+        is_let_open = kw.startswith("open") and bool(re.search(rf"{_IDENT_L}let$", prefix))
         if is_let_open:
             tail_re = (
-                r"\s*\)\s*in(?![A-Za-z0-9_'])"
+                rf"\s*\)\s*in{_IDENT_R}"
                 if match.group("lparen")
-                else r"\s*in(?![A-Za-z0-9_'])"
+                else rf"\s*in{_IDENT_R}"
             )
             in_match = re.match(tail_re, cleaned[match.end() :])
             if in_match is not None:
                 scope_start = match.end() + in_match.end()
-                spans.append((scope_start, _find_let_open_scope_end(cleaned, scope_start)))
+                spans[resolved].append(
+                    (scope_start, _find_let_expr_scope_end(cleaned, scope_start))
+                )
                 continue
         scope_start = match.end()
         if match.group("lparen"):
             close_paren = re.match(r"\s*\)", cleaned[scope_start:])
             if close_paren is not None:
                 scope_start += close_paren.end()
-        spans.append((scope_start, _find_block_scope_end(cleaned, scope_start)))
+        spans[resolved].append((scope_start, _find_block_scope_end(cleaned, scope_start)))
     return spans
 
 
 def _check_partial_io_modules(rel: Path, cleaned: str) -> list[str]:
-    """Check I/O members of partially-allowed modules (e.g. Printf/Format) across aliases and opens."""
-    alias_pairs = [
-        (m.group("lhs"), m.group("rhs")) for m in MODULE_ALIAS_DECL_RE.finditer(cleaned)
-    ]
+    """Check I/O members of partially-allowed modules (e.g. Printf/Format) across scoped aliases and opens."""
+    bindings = _collect_module_bindings(cleaned)
+    open_spans = _find_open_spans(cleaned, bindings)
+    all_members = sorted(
+        {m for members, _ in PARTIAL_IO_MODULES.values() for m in members},
+        key=len,
+        reverse=True,
+    )
+    member_alt = "|".join(re.escape(m) for m in all_members)
+    call_re = re.compile(
+        _IDENT_L
+        + r"(?:(?P<modpath>[A-Z][A-Za-z0-9_']*(?:\s*\.\s*[A-Z][A-Za-z0-9_']*)*)\s*\.\s*)?"
+        + rf"(?P<fn>{member_alt})"
+        + _IDENT_R
+    )
     errors: list[str] = []
-    for mod_name, (members, allow_unqualified) in PARTIAL_IO_MODULES.items():
-        aliases = {mod_name}
-        changed = True
-        while changed:
-            changed = False
-            for lhs, rhs in alias_pairs:
-                if rhs in aliases and lhs not in aliases:
-                    aliases.add(lhs)
-                    changed = True
-
-        alias_alt = "|".join(re.escape(a) for a in sorted(aliases, key=len, reverse=True))
-        open_spans = _find_open_spans(cleaned, alias_alt) if allow_unqualified else []
-        member_alt = "|".join(re.escape(m) for m in members)
-        call_re = re.compile(
-            rf"(?<![A-Za-z0-9_'])(?:(?P<mod>[A-Z][A-Za-z0-9_']*)\s*\.\s*)?(?P<fn>{member_alt})(?![A-Za-z0-9_'])"
-        )
-        for match in call_re.finditer(cleaned):
-            mod = match.group("mod")
-            fn = match.group("fn")
-            if mod is not None:
-                if mod not in aliases:
-                    continue
-                ident = f"{mod}.{fn}"
-                lineno = cleaned.count("\n", 0, match.start("fn")) + 1
-            else:
-                fn_pos = match.start("fn")
-                if not any(start <= fn_pos < end for start, end in open_spans):
-                    continue
-                # Skip field projections or qualified accesses through unrelated modules (e.g. x.printf).
-                prev_idx = fn_pos - 1
-                while prev_idx >= 0 and cleaned[prev_idx].isspace():
-                    prev_idx -= 1
-                if prev_idx >= 0 and cleaned[prev_idx] == ".":
-                    continue
-                ident = f"{fn} (via opened {mod_name})"
-                lineno = cleaned.count("\n", 0, fn_pos) + 1
+    for match in call_re.finditer(cleaned):
+        modpath = match.group("modpath")
+        fn = match.group("fn")
+        fn_pos = match.start("fn")
+        if modpath is not None:
+            path = tuple(p.strip() for p in modpath.split("."))
+            resolved = _resolve_module_path(path, match.start(), bindings)
+            if resolved is None or resolved not in PARTIAL_IO_MODULES:
+                continue
+            members, _ = PARTIAL_IO_MODULES[resolved]
+            if fn not in members:
+                continue
+            clean_mod = ".".join(path)
+            ident = f"{clean_mod}.{fn}"
+            lineno = cleaned.count("\n", 0, fn_pos) + 1
             errors.append(
                 f"{rel}:{lineno}: calls forbidden I/O primitive `{ident}` inside deterministic core. "
                 "Fix: remove I/O from ocam/src/ and return structured values instead."
             )
+        else:
+            # Skip field projections or qualified accesses through unrelated expressions (e.g. x.printf).
+            prev_idx = fn_pos - 1
+            while prev_idx >= 0 and cleaned[prev_idx].isspace():
+                prev_idx -= 1
+            if prev_idx >= 0 and cleaned[prev_idx] == ".":
+                continue
+            for mod_name, spans in open_spans.items():
+                members, _ = PARTIAL_IO_MODULES[mod_name]
+                if fn not in members:
+                    continue
+                if any(start <= fn_pos < end for start, end in spans):
+                    lineno = cleaned.count("\n", 0, fn_pos) + 1
+                    errors.append(
+                        f"{rel}:{lineno}: calls forbidden I/O primitive `{fn} (via opened {mod_name})` inside deterministic core. "
+                        "Fix: remove I/O from ocam/src/ and return structured values instead."
+                    )
+                    break
     return errors
 
 
