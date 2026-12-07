@@ -302,6 +302,141 @@ def check_core_sources(root: Path) -> list[str]:
     return errors
 
 
+_SCOPE_TOKEN_RE = re.compile(
+    r";;"
+    r"|[(\[{)\]}]"
+    r"|(?<![A-Za-z0-9_'])(?:begin|struct|sig|object|end|let|in|and|type|exception|external|val|module|class|open|include)(?![A-Za-z0-9_'])"
+)
+
+
+def _find_matching_delim(text: str, open_pos: int) -> int:
+    """Return index just past the delimiter matching text[open_pos] in (, [, {."""
+    depth = 0
+    for idx in range(open_pos, len(text)):
+        ch = text[idx]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                return idx + 1
+    return len(text)
+
+
+def _find_block_scope_end(text: str, start_pos: int) -> int:
+    """Return end index of the enclosing block/struct/parens starting at start_pos."""
+    depth = 0
+    for match in _SCOPE_TOKEN_RE.finditer(text, start_pos):
+        tok = match.group(0)
+        if tok in ("(", "[", "{", "begin", "struct", "sig", "object"):
+            depth += 1
+        elif tok in (")", "]", "}", "end"):
+            if depth == 0:
+                return match.start()
+            depth -= 1
+    return len(text)
+
+
+def _let_has_matching_in(tokens: list[re.Match[str]], idx: int) -> bool:
+    """Return True if the `let` at tokens[idx] is closed by a matching `in` in this block."""
+    depth = 0
+    let_depth = 1
+    for match in tokens[idx + 1 :]:
+        tok = match.group(0)
+        if tok in ("(", "[", "{", "begin", "struct", "sig", "object"):
+            depth += 1
+        elif tok in (")", "]", "}", "end"):
+            if depth == 0:
+                return False
+            depth -= 1
+        elif depth == 0:
+            if tok in (";;", "external", "val", "class"):
+                return False
+            if tok == "let":
+                let_depth += 1
+            elif tok == "in":
+                let_depth -= 1
+                if let_depth == 0:
+                    return True
+    return False
+
+
+def _find_let_open_scope_end(text: str, start_pos: int) -> int:
+    """Return end index of the expression body following `let open M in`."""
+    tokens = list(_SCOPE_TOKEN_RE.finditer(text, start_pos))
+    depth = 0
+    let_depth = 0
+    for idx, match in enumerate(tokens):
+        tok = match.group(0)
+        prev_tok = tokens[idx - 1].group(0) if idx > 0 else ""
+        if tok in ("(", "[", "{", "begin", "struct", "sig", "object"):
+            depth += 1
+        elif tok in (")", "]", "}", "end"):
+            if depth == 0:
+                return match.start()
+            depth -= 1
+        elif depth == 0:
+            if tok == ";;":
+                return match.start()
+            if tok == "let":
+                if let_depth == 0 and not _let_has_matching_in(tokens, idx):
+                    return match.start()
+                let_depth += 1
+            elif tok == "in":
+                if let_depth == 0:
+                    return match.start()
+                let_depth -= 1
+            elif tok in ("and", "external", "val", "class") and let_depth == 0:
+                return match.start()
+            elif (
+                tok in ("type", "exception", "module", "open", "include")
+                and let_depth == 0
+                and prev_tok != "let"
+            ):
+                return match.start()
+    return len(text)
+
+
+def _find_open_spans(cleaned: str, alias_alt: str) -> list[tuple[int, int]]:
+    """Return lexical (start, end) spans where any alias in alias_alt is opened."""
+    spans: list[tuple[int, int]] = []
+    local_open_re = re.compile(
+        rf"(?<![A-Za-z0-9_'])(?:{alias_alt})\s*\.\s*(?P<delim>[\(\[\{{])"
+    )
+    for match in local_open_re.finditer(cleaned):
+        open_pos = match.start("delim")
+        spans.append((open_pos, _find_matching_delim(cleaned, open_pos)))
+
+    open_re = re.compile(
+        rf"(?<![A-Za-z0-9_'])(?P<kw>open!?|include)\s+(?P<lparen>\()?\s*{_MOD_PREFIX}(?:{alias_alt})(?![A-Za-z0-9_'])",
+        re.DOTALL,
+    )
+    for match in open_re.finditer(cleaned):
+        kw = match.group("kw")
+        prefix = cleaned[: match.start()].rstrip()
+        is_let_open = kw.startswith("open") and bool(
+            re.search(r"(?<![A-Za-z0-9_'])let$", prefix)
+        )
+        if is_let_open:
+            tail_re = (
+                r"\s*\)\s*in(?![A-Za-z0-9_'])"
+                if match.group("lparen")
+                else r"\s*in(?![A-Za-z0-9_'])"
+            )
+            in_match = re.match(tail_re, cleaned[match.end() :])
+            if in_match is not None:
+                scope_start = match.end() + in_match.end()
+                spans.append((scope_start, _find_let_open_scope_end(cleaned, scope_start)))
+                continue
+        scope_start = match.end()
+        if match.group("lparen"):
+            close_paren = re.match(r"\s*\)", cleaned[scope_start:])
+            if close_paren is not None:
+                scope_start += close_paren.end()
+        spans.append((scope_start, _find_block_scope_end(cleaned, scope_start)))
+    return spans
+
+
 def _check_partial_io_modules(rel: Path, cleaned: str) -> list[str]:
     """Check I/O members of partially-allowed modules (e.g. Printf/Format) across aliases and opens."""
     alias_pairs = [
@@ -319,17 +454,10 @@ def _check_partial_io_modules(rel: Path, cleaned: str) -> list[str]:
                     changed = True
 
         alias_alt = "|".join(re.escape(a) for a in sorted(aliases, key=len, reverse=True))
-        is_opened = allow_unqualified and bool(
-            re.search(
-                rf"\b(?:open!?|include)\s+\(?\s*{_MOD_PREFIX}(?:{alias_alt})\b"
-                rf"|\b(?:{alias_alt})\s*\.\s*[\(\[\{{]",
-                cleaned,
-                re.DOTALL,
-            )
-        )
+        open_spans = _find_open_spans(cleaned, alias_alt) if allow_unqualified else []
         member_alt = "|".join(re.escape(m) for m in members)
         call_re = re.compile(
-            rf"\b(?:(?P<mod>[A-Z][A-Za-z0-9_']*)\s*\.\s*)?(?P<fn>{member_alt})\b"
+            rf"(?<![A-Za-z0-9_'])(?:(?P<mod>[A-Z][A-Za-z0-9_']*)\s*\.\s*)?(?P<fn>{member_alt})(?![A-Za-z0-9_'])"
         )
         for match in call_re.finditer(cleaned):
             mod = match.group("mod")
@@ -340,16 +468,17 @@ def _check_partial_io_modules(rel: Path, cleaned: str) -> list[str]:
                 ident = f"{mod}.{fn}"
                 lineno = cleaned.count("\n", 0, match.start("fn")) + 1
             else:
-                if not is_opened:
+                fn_pos = match.start("fn")
+                if not any(start <= fn_pos < end for start, end in open_spans):
                     continue
                 # Skip field projections or qualified accesses through unrelated modules (e.g. x.printf).
-                prev_idx = match.start("fn") - 1
+                prev_idx = fn_pos - 1
                 while prev_idx >= 0 and cleaned[prev_idx].isspace():
                     prev_idx -= 1
                 if prev_idx >= 0 and cleaned[prev_idx] == ".":
                     continue
                 ident = f"{fn} (via opened {mod_name})"
-                lineno = cleaned.count("\n", 0, match.start("fn")) + 1
+                lineno = cleaned.count("\n", 0, fn_pos) + 1
             errors.append(
                 f"{rel}:{lineno}: calls forbidden I/O primitive `{ident}` inside deterministic core. "
                 "Fix: remove I/O from ocam/src/ and return structured values instead."
