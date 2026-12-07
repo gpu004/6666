@@ -60,6 +60,8 @@ When the user explicitly asks to commit and push:
 - Run `python3 scripts/check_core_boundary.py` to verify `ocam/src/` stays
   Stdlib-only/deterministic and `path/to/tigerbeetle` remains pinned (also
   enforced in CI).
+- Run `python3 scripts/check_vendored_zig.py` to verify vendored Zig sources
+  under `ocam/src/` match `path/to/tigerbeetle/src/` (also enforced in CI).
 - Compare compatibility work against the pinned TigerBeetle revision.
 - Report exact checks run and any remaining blockers. Do not claim completion
   from static inspection when the real execution path can be tested.
