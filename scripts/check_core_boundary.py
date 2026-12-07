@@ -402,6 +402,15 @@ class _OpenStmt(NamedTuple):
     scope_end: int
 
 
+class _ValueDef(NamedTuple):
+    name: str
+    name_pos: int
+    decl_pos: int
+    scope_start: int
+    scope_end: int
+    is_local: bool
+
+
 def _find_matching_block_bounds(text: str, start_pos: int) -> tuple[int, int]:
     """Return (close_start, close_end) for the closing delimiter matching start_pos."""
     depth = 0
@@ -476,265 +485,351 @@ def _find_matching_in_end(text: str, start_pos: int) -> int | None:
     return None
 
 
-def _collect_module_env(
-    cleaned: str,
-) -> tuple[list[_ModuleBinding], list[_IncludeStmt], list[_OpenStmt]]:
-    """Collect lexically scoped module bindings, `include` statements, and `open` statements."""
-    bindings: list[_ModuleBinding] = []
-    for match in MODULE_DEF_HEADER_RE.finditer(cleaned):
-        lhs = match.group("lhs")
-        decl_pos = match.start()
-        rhs_start = match.end()
-        prefix = cleaned[:decl_pos].rstrip()
-        is_let_module = bool(re.search(rf"{_IDENT_L}let$", prefix))
+def _find_eq_at_depth0(text: str, start_pos: int) -> int | None:
+    """Return index of the first top-level `=` starting at start_pos (skipping nested blocks)."""
+    depth = 0
+    for match in re.finditer(
+        r";;|[(\[{)\]}]|=|(?<![A-Za-z0-9_'])(?:begin|struct|sig|object|end)(?![A-Za-z0-9_'])",
+        text[start_pos:],
+    ):
+        tok = match.group(0)
+        if tok in ("(", "[", "{", "begin", "struct", "sig", "object"):
+            depth += 1
+        elif tok in (")", "]", "}", "end"):
+            if depth == 0:
+                return None
+            depth -= 1
+        elif depth == 0:
+            if tok == ";;":
+                return None
+            if tok == "=":
+                abs_pos = start_pos + match.start()
+                prev_ch = text[abs_pos - 1] if abs_pos > 0 else ""
+                next_ch = text[abs_pos + 1] if abs_pos + 1 < len(text) else ""
+                if prev_ch not in "=!<>:" and next_ch not in "=>":
+                    return abs_pos
+    return None
 
-        rhs_parts: tuple[str, ...] | None = None
-        struct_span: tuple[int, int] | None = None
-        rhs_end = rhs_start
-        alias_match = _MODULE_ALIAS_RHS_RE.match(cleaned, rhs_start)
-        if alias_match is not None:
-            after_path = alias_match.end()
-            # Functor applications such as `Map.Make(Int)` define a fresh module, not an alias.
-            next_nonspace = re.match(r"\s*(\S)?", cleaned[after_path:])
-            next_ch = next_nonspace.group(1) if next_nonspace else None
-            if next_ch != "(":
-                rhs_parts = tuple(p.strip() for p in alias_match.group("path").split("."))
-                rhs_end = after_path
-                if alias_match.group("lparen"):
-                    close_paren = re.match(r"\s*\)", cleaned[rhs_end:])
-                    if close_paren is not None:
-                        rhs_end += close_paren.end()
-        if rhs_parts is None:
-            struct_match = _MODULE_STRUCT_RHS_RE.match(cleaned, rhs_start)
-            if struct_match is not None:
-                s_start = struct_match.start("struct")
-                body_end, rhs_end = _find_matching_block_bounds(cleaned, s_start)
-                struct_span = (s_start, body_end)
-            elif rhs_start < len(cleaned) and cleaned[rhs_start] == "(":
-                rhs_end = _find_matching_delim(cleaned, rhs_start)
 
-        if is_let_module:
-            in_end = _find_matching_in_end(cleaned, rhs_end)
+class _ModuleEnv:
+    """Lexically scoped module/value environment with memoized resolution."""
+
+    def __init__(self, cleaned: str, member_alt: str) -> None:
+        self.bindings: list[_ModuleBinding] = []
+        self.includes: list[_IncludeStmt] = []
+        self.opens: list[_OpenStmt] = []
+        self.value_defs: list[_ValueDef] = []
+        self.value_def_positions: set[int] = set()
+
+        self._collect(cleaned, member_alt)
+
+        self._target_cache: dict[
+            tuple[tuple[str, ...], int], tuple[str, str | tuple[int, int]] | None
+        ] = {}
+        self._member_cache: dict[
+            tuple[tuple[int, int], str], tuple[str, str | tuple[int, int]] | None
+        ] = {}
+        self._val_status_cache: dict[
+            tuple[tuple[str, str | tuple[int, int]] | None, str], str
+        ] = {}
+        self._in_progress_targets: set[tuple[tuple[str, ...], int]] = set()
+        self._in_progress_members: set[tuple[tuple[int, int], str]] = set()
+        self._in_progress_vals: set[tuple[tuple[int, int], str]] = set()
+
+        # Resolve opens once in declaration order so lookup across active opens is O(N) not O(2^N).
+        self.opens.sort(key=lambda op: op.decl_pos)
+        self.open_targets: list[
+            tuple[_OpenStmt, tuple[str, str | tuple[int, int]] | None]
+        ] = []
+        self.struct_opens: list[tuple[_OpenStmt, tuple[int, int]]] = []
+        for op in self.opens:
+            target = self.resolve_target(op.path, op.decl_pos)
+            self.open_targets.append((op, target))
+            if target is not None and target[0] == "struct":
+                assert isinstance(target[1], tuple)
+                self.struct_opens.append((op, target[1]))
+
+    def _collect(self, cleaned: str, member_alt: str) -> None:
+        for match in MODULE_DEF_HEADER_RE.finditer(cleaned):
+            lhs = match.group("lhs")
+            decl_pos = match.start()
+            rhs_start = match.end()
+            prefix = cleaned[:decl_pos].rstrip()
+            is_let_module = bool(re.search(rf"{_IDENT_L}let$", prefix))
+
+            rhs_parts: tuple[str, ...] | None = None
+            struct_span: tuple[int, int] | None = None
+            rhs_end = rhs_start
+            alias_match = _MODULE_ALIAS_RHS_RE.match(cleaned, rhs_start)
+            if alias_match is not None:
+                after_path = alias_match.end()
+                # Functor applications such as `Map.Make(Int)` define a fresh module, not an alias.
+                next_nonspace = re.match(r"\s*(\S)?", cleaned[after_path:])
+                next_ch = next_nonspace.group(1) if next_nonspace else None
+                if next_ch != "(":
+                    rhs_parts = tuple(p.strip() for p in alias_match.group("path").split("."))
+                    rhs_end = after_path
+                    if alias_match.group("lparen"):
+                        close_paren = re.match(r"\s*\)", cleaned[rhs_end:])
+                        if close_paren is not None:
+                            rhs_end += close_paren.end()
+            if rhs_parts is None:
+                struct_match = _MODULE_STRUCT_RHS_RE.match(cleaned, rhs_start)
+                if struct_match is not None:
+                    s_start = struct_match.start("struct")
+                    body_end, rhs_end = _find_matching_block_bounds(cleaned, s_start)
+                    struct_span = (s_start, body_end)
+                elif rhs_start < len(cleaned) and cleaned[rhs_start] == "(":
+                    rhs_end = _find_matching_delim(cleaned, rhs_start)
+
+            if is_let_module:
+                in_end = _find_matching_in_end(cleaned, rhs_end)
+                if in_end is not None:
+                    scope_start = in_end
+                    scope_end = _find_let_expr_scope_end(cleaned, scope_start)
+                    self.bindings.append(
+                        _ModuleBinding(
+                            lhs, rhs_parts, struct_span, decl_pos, scope_start, scope_end, True
+                        )
+                    )
+                    continue
+            scope_start = rhs_end
+            scope_end = _find_block_scope_end(cleaned, scope_start)
+            self.bindings.append(
+                _ModuleBinding(
+                    lhs, rhs_parts, struct_span, decl_pos, scope_start, scope_end, False
+                )
+            )
+
+        local_open_re = re.compile(
+            _IDENT_L
+            + r"(?P<path>[A-Z][A-Za-z0-9_']*(?:\s*\.\s*[A-Z][A-Za-z0-9_']*)*)"
+            + r"\s*\.\s*(?P<delim>[\(\[\{])"
+        )
+        for match in local_open_re.finditer(cleaned):
+            path = tuple(p.strip() for p in match.group("path").split("."))
+            open_pos = match.start("delim")
+            self.opens.append(
+                _OpenStmt(path, match.start(), open_pos, _find_matching_delim(cleaned, open_pos))
+            )
+
+        open_or_include_re = re.compile(
+            _IDENT_L
+            + r"(?P<kw>open!?|include)\s+(?P<lparen>\()?\s*"
+            + r"(?P<path>[A-Z][A-Za-z0-9_']*(?:\s*\.\s*[A-Z][A-Za-z0-9_']*)*)"
+            + _IDENT_R,
+            re.DOTALL,
+        )
+        for match in open_or_include_re.finditer(cleaned):
+            kw = match.group("kw")
+            path = tuple(p.strip() for p in match.group("path").split("."))
+            decl_pos = match.start()
+            prefix = cleaned[:decl_pos].rstrip()
+            is_let_open = kw.startswith("open") and bool(re.search(rf"{_IDENT_L}let$", prefix))
+            if is_let_open:
+                tail_re = (
+                    rf"\s*\)\s*in{_IDENT_R}"
+                    if match.group("lparen")
+                    else rf"\s*in{_IDENT_R}"
+                )
+                in_match = re.match(tail_re, cleaned[match.end() :])
+                if in_match is not None:
+                    scope_start = match.end() + in_match.end()
+                    scope_end = _find_let_expr_scope_end(cleaned, scope_start)
+                    self.opens.append(_OpenStmt(path, decl_pos, scope_start, scope_end))
+                    continue
+            scope_start = match.end()
+            if match.group("lparen"):
+                close_paren = re.match(r"\s*\)", cleaned[scope_start:])
+                if close_paren is not None:
+                    scope_start += close_paren.end()
+            scope_end = _find_block_scope_end(cleaned, scope_start)
+            if kw == "include":
+                self.includes.append(_IncludeStmt(path, decl_pos, scope_start, scope_end))
+            self.opens.append(_OpenStmt(path, decl_pos, scope_start, scope_end))
+
+        value_def_re = re.compile(
+            _IDENT_L
+            + r"(?P<kw>let(?:\s+rec)?|and|val)\s+(?P<name>"
+            + member_alt
+            + r")"
+            + _IDENT_R
+        )
+        for match in value_def_re.finditer(cleaned):
+            kw = match.group("kw")
+            name = match.group("name")
+            name_pos = match.start("name")
+            self.value_def_positions.add(name_pos)
+            if kw == "val":
+                continue
+            decl_pos = match.start()
+            in_end = _find_matching_in_end(cleaned, match.end())
             if in_end is not None:
                 scope_start = in_end
                 scope_end = _find_let_expr_scope_end(cleaned, scope_start)
-                bindings.append(
-                    _ModuleBinding(
-                        lhs, rhs_parts, struct_span, decl_pos, scope_start, scope_end, True
-                    )
+                self.value_defs.append(
+                    _ValueDef(name, name_pos, decl_pos, scope_start, scope_end, True)
                 )
                 continue
-        scope_start = rhs_end
-        scope_end = _find_block_scope_end(cleaned, scope_start)
-        bindings.append(
-            _ModuleBinding(lhs, rhs_parts, struct_span, decl_pos, scope_start, scope_end, False)
-        )
-
-    includes: list[_IncludeStmt] = []
-    opens: list[_OpenStmt] = []
-
-    local_open_re = re.compile(
-        _IDENT_L
-        + r"(?P<path>[A-Z][A-Za-z0-9_']*(?:\s*\.\s*[A-Z][A-Za-z0-9_']*)*)"
-        + r"\s*\.\s*(?P<delim>[\(\[\{])"
-    )
-    for match in local_open_re.finditer(cleaned):
-        path = tuple(p.strip() for p in match.group("path").split("."))
-        open_pos = match.start("delim")
-        opens.append(_OpenStmt(path, match.start(), open_pos, _find_matching_delim(cleaned, open_pos)))
-
-    open_or_include_re = re.compile(
-        _IDENT_L
-        + r"(?P<kw>open!?|include)\s+(?P<lparen>\()?\s*"
-        + r"(?P<path>[A-Z][A-Za-z0-9_']*(?:\s*\.\s*[A-Z][A-Za-z0-9_']*)*)"
-        + _IDENT_R,
-        re.DOTALL,
-    )
-    for match in open_or_include_re.finditer(cleaned):
-        kw = match.group("kw")
-        path = tuple(p.strip() for p in match.group("path").split("."))
-        decl_pos = match.start()
-        prefix = cleaned[:decl_pos].rstrip()
-        is_let_open = kw.startswith("open") and bool(re.search(rf"{_IDENT_L}let$", prefix))
-        if is_let_open:
-            tail_re = (
-                rf"\s*\)\s*in{_IDENT_R}"
-                if match.group("lparen")
-                else rf"\s*in{_IDENT_R}"
-            )
-            in_match = re.match(tail_re, cleaned[match.end() :])
-            if in_match is not None:
-                scope_start = match.end() + in_match.end()
-                scope_end = _find_let_expr_scope_end(cleaned, scope_start)
-                opens.append(_OpenStmt(path, decl_pos, scope_start, scope_end))
+            eq_pos = _find_eq_at_depth0(cleaned, match.end())
+            if eq_pos is None:
                 continue
-        scope_start = match.end()
-        if match.group("lparen"):
-            close_paren = re.match(r"\s*\)", cleaned[scope_start:])
-            if close_paren is not None:
-                scope_start += close_paren.end()
-        scope_end = _find_block_scope_end(cleaned, scope_start)
-        if kw == "include":
-            includes.append(_IncludeStmt(path, decl_pos, scope_start, scope_end))
-        opens.append(_OpenStmt(path, decl_pos, scope_start, scope_end))
-    return bindings, includes, opens
-
-
-def _resolve_struct_member(
-    struct_span: tuple[int, int],
-    member: str,
-    bindings: list[_ModuleBinding],
-    includes: list[_IncludeStmt],
-    opens: list[_OpenStmt],
-    _depth: int,
-) -> tuple[str, str | tuple[int, int]] | None:
-    """Resolve an exported submodule `member` of a `struct` span."""
-    if _depth > 16:
-        return None
-    s_start, body_end = struct_span
-    candidates: list[tuple[int, tuple[str, str | tuple[int, int]] | None]] = []
-    for b in bindings:
-        if not b.is_local and b.lhs == member and s_start < b.decl_pos < body_end and b.scope_end == body_end:
-            if b.rhs_parts is not None:
-                resolved = _resolve_module_target(
-                    b.rhs_parts, b.decl_pos, bindings, includes, opens, _depth + 1
-                )
-            elif b.struct_span is not None:
-                resolved = ("struct", b.struct_span)
+            if re.match(r"let\s+rec$", kw):
+                scope_start = eq_pos + 1
             else:
-                resolved = None
-            candidates.append((b.decl_pos, resolved))
-    for inc in includes:
-        if s_start < inc.decl_pos < body_end and inc.scope_end == body_end:
-            inc_target = _resolve_module_target(
-                inc.path, inc.decl_pos, bindings, includes, opens, _depth + 1
+                scope_start = _find_let_expr_scope_end(cleaned, eq_pos + 1)
+            scope_end = _find_block_scope_end(cleaned, match.end())
+            self.value_defs.append(
+                _ValueDef(name, name_pos, decl_pos, scope_start, scope_end, False)
             )
-            if inc_target is not None and inc_target[0] == "struct":
-                assert isinstance(inc_target[1], tuple)
-                sub = _resolve_struct_member(
-                    inc_target[1], member, bindings, includes, opens, _depth + 1
-                )
-                if sub is not None:
-                    candidates.append((inc.decl_pos, sub))
-    if not candidates:
-        return None
-    return max(candidates, key=lambda item: item[0])[1]
 
-
-def _resolve_module_target(
-    path: tuple[str, ...],
-    pos: int,
-    bindings: list[_ModuleBinding],
-    includes: list[_IncludeStmt],
-    opens: list[_OpenStmt],
-    _depth: int = 0,
-) -> tuple[str, str | tuple[int, int]] | None:
-    """Resolve a module path at `pos` to ('builtin', name), ('struct', span), or None."""
-    if not path or _depth > 16:
-        return None
-    if len(path) >= 2:
-        prefix = _resolve_module_target(path[:-1], pos, bindings, includes, opens, _depth + 1)
-        if prefix is None:
+    def resolve_struct_member(
+        self, struct_span: tuple[int, int], member: str, _depth: int = 0
+    ) -> tuple[str, str | tuple[int, int]] | None:
+        key = (struct_span, member)
+        if key in self._member_cache:
+            return self._member_cache[key]
+        if _depth > 16 or key in self._in_progress_members:
             return None
-        if prefix == ("builtin", "Stdlib"):
-            return ("builtin", path[-1])
-        if prefix[0] == "struct":
-            assert isinstance(prefix[1], tuple)
-            return _resolve_struct_member(
-                prefix[1], path[-1], bindings, includes, opens, _depth + 1
-            )
-        return None
+        self._in_progress_members.add(key)
+        try:
+            s_start, body_end = struct_span
+            candidates: list[tuple[int, tuple[str, str | tuple[int, int]] | None]] = []
+            for b in self.bindings:
+                if (
+                    not b.is_local
+                    and b.lhs == member
+                    and s_start < b.decl_pos < body_end
+                    and b.scope_end == body_end
+                ):
+                    if b.rhs_parts is not None:
+                        resolved = self.resolve_target(b.rhs_parts, b.decl_pos, _depth + 1)
+                    elif b.struct_span is not None:
+                        resolved = ("struct", b.struct_span)
+                    else:
+                        resolved = None
+                    candidates.append((b.decl_pos, resolved))
+            for inc in self.includes:
+                if s_start < inc.decl_pos < body_end and inc.scope_end == body_end:
+                    inc_target = self.resolve_target(inc.path, inc.decl_pos, _depth + 1)
+                    if inc_target is not None and inc_target[0] == "struct":
+                        assert isinstance(inc_target[1], tuple)
+                        sub = self.resolve_struct_member(inc_target[1], member, _depth + 1)
+                        if sub is not None:
+                            candidates.append((inc.decl_pos, sub))
+            result = max(candidates, key=lambda item: item[0])[1] if candidates else None
+            self._member_cache[key] = result
+            return result
+        finally:
+            self._in_progress_members.discard(key)
 
-    cur = path[0]
-    candidates: list[tuple[int, tuple[str, str | tuple[int, int]] | None]] = []
-    for b in bindings:
-        if b.lhs == cur and b.scope_start <= pos < b.scope_end:
-            if b.rhs_parts is not None:
-                resolved = _resolve_module_target(
-                    b.rhs_parts, b.decl_pos, bindings, includes, opens, _depth + 1
-                )
-            elif b.struct_span is not None:
-                resolved = ("struct", b.struct_span)
+    def resolve_target(
+        self, path: tuple[str, ...], pos: int, _depth: int = 0
+    ) -> tuple[str, str | tuple[int, int]] | None:
+        if not path or _depth > 16:
+            return None
+        key = (path, pos)
+        if key in self._target_cache:
+            return self._target_cache[key]
+        if key in self._in_progress_targets:
+            return None
+        self._in_progress_targets.add(key)
+        try:
+            if len(path) >= 2:
+                prefix = self.resolve_target(path[:-1], pos, _depth + 1)
+                if prefix is None:
+                    result = None
+                elif prefix == ("builtin", "Stdlib"):
+                    result = ("builtin", path[-1])
+                elif prefix[0] == "struct":
+                    assert isinstance(prefix[1], tuple)
+                    result = self.resolve_struct_member(prefix[1], path[-1], _depth + 1)
+                else:
+                    result = None
+                self._target_cache[key] = result
+                return result
+
+            cur = path[0]
+            candidates: list[tuple[int, tuple[str, str | tuple[int, int]] | None]] = []
+            for b in self.bindings:
+                if b.lhs == cur and b.scope_start <= pos < b.scope_end:
+                    if b.rhs_parts is not None:
+                        resolved = self.resolve_target(b.rhs_parts, b.decl_pos, _depth + 1)
+                    elif b.struct_span is not None:
+                        resolved = ("struct", b.struct_span)
+                    else:
+                        resolved = None
+                    candidates.append((b.scope_start, resolved))
+            # Only opens that resolved to a `struct` can export submodules.
+            for op, struct_span in self.struct_opens:
+                if op.scope_start <= pos < op.scope_end:
+                    sub = self.resolve_struct_member(struct_span, cur, _depth + 1)
+                    if sub is not None:
+                        candidates.append((op.scope_start, sub))
+            result = (
+                max(candidates, key=lambda item: item[0])[1] if candidates else ("builtin", cur)
+            )
+            self._target_cache[key] = result
+            return result
+        finally:
+            self._in_progress_targets.discard(key)
+
+    def member_io_status(
+        self, target: tuple[str, str | tuple[int, int]] | None, fn: str
+    ) -> str:
+        """Return partial-IO module name if `target` exposes `fn` as I/O, 'override' if shadowed, else 'absent'."""
+        if target is None:
+            return "absent"
+        key = (target, fn)
+        if key in self._val_status_cache:
+            return self._val_status_cache[key]
+        kind, val = target
+        if kind == "builtin":
+            assert isinstance(val, str)
+            if val in PARTIAL_IO_MODULES and fn in PARTIAL_IO_MODULES[val][0]:
+                res = val
             else:
-                resolved = None
-            candidates.append((b.scope_start, resolved))
-    for op in opens:
-        if op.scope_start <= pos < op.scope_end:
-            op_target = _resolve_module_target(
-                op.path, op.decl_pos, bindings, includes, opens, _depth + 1
-            )
-            if op_target is not None and op_target[0] == "struct":
-                assert isinstance(op_target[1], tuple)
-                sub = _resolve_struct_member(
-                    op_target[1], cur, bindings, includes, opens, _depth + 1
-                )
-                if sub is not None:
-                    candidates.append((op.scope_start, sub))
-    if not candidates:
-        return ("builtin", cur)
-    return max(candidates, key=lambda item: item[0])[1]
-
-
-def _target_partial_io_modules(
-    target: tuple[str, str | tuple[int, int]] | None,
-    bindings: list[_ModuleBinding],
-    includes: list[_IncludeStmt],
-    opens: list[_OpenStmt],
-    _seen_structs: frozenset[tuple[int, int]] = frozenset(),
-) -> list[str]:
-    """Return partial-IO module names exposed directly or via `include` by `target`."""
-    if target is None:
-        return []
-    kind, val = target
-    if kind == "builtin":
-        assert isinstance(val, str)
-        return [val] if val in PARTIAL_IO_MODULES else []
-    assert isinstance(val, tuple)
-    if val in _seen_structs:
-        return []
-    next_seen = _seen_structs | {val}
-    s_start, body_end = val
-    exposed: list[str] = []
-    for inc in includes:
-        if s_start < inc.decl_pos < body_end and inc.scope_end == body_end:
-            inc_target = _resolve_module_target(inc.path, inc.decl_pos, bindings, includes, opens)
-            for mod_name in _target_partial_io_modules(
-                inc_target, bindings, includes, opens, next_seen
-            ):
-                if mod_name not in exposed:
-                    exposed.append(mod_name)
-    return exposed
-
-
-def _find_open_spans(
-    bindings: list[_ModuleBinding],
-    includes: list[_IncludeStmt],
-    opens: list[_OpenStmt],
-) -> dict[str, list[tuple[int, int]]]:
-    """Return lexical (start, end) open spans per allow_unqualified partial-IO module."""
-    spans: dict[str, list[tuple[int, int]]] = {
-        mod_name: []
-        for mod_name, (_, allow_unqualified) in PARTIAL_IO_MODULES.items()
-        if allow_unqualified
-    }
-    for op in opens:
-        target = _resolve_module_target(op.path, op.decl_pos, bindings, includes, opens)
-        for mod_name in _target_partial_io_modules(target, bindings, includes, opens):
-            if mod_name in spans:
-                spans[mod_name].append((op.scope_start, op.scope_end))
-    return spans
+                res = "absent"
+            self._val_status_cache[key] = res
+            return res
+        assert isinstance(val, tuple)
+        val_key = (val, fn)
+        if val_key in self._in_progress_vals:
+            return "absent"
+        self._in_progress_vals.add(val_key)
+        try:
+            s_start, body_end = val
+            candidates: list[tuple[int, str]] = []
+            for v in self.value_defs:
+                if (
+                    not v.is_local
+                    and v.name == fn
+                    and s_start < v.decl_pos < body_end
+                    and v.scope_end == body_end
+                ):
+                    candidates.append((v.decl_pos, "override"))
+            for inc in self.includes:
+                if s_start < inc.decl_pos < body_end and inc.scope_end == body_end:
+                    inc_target = self.resolve_target(inc.path, inc.decl_pos)
+                    status = self.member_io_status(inc_target, fn)
+                    if status != "absent":
+                        candidates.append((inc.decl_pos, status))
+            res = max(candidates, key=lambda item: item[0])[1] if candidates else "absent"
+            self._val_status_cache[key] = res
+            return res
+        finally:
+            self._in_progress_vals.discard(val_key)
 
 
 def _check_partial_io_modules(rel: Path, cleaned: str) -> list[str]:
     """Check I/O members of partially-allowed modules (e.g. Printf/Format) across scoped aliases and opens."""
-    bindings, includes, opens = _collect_module_env(cleaned)
-    open_spans = _find_open_spans(bindings, includes, opens)
     all_members = sorted(
         {m for members, _ in PARTIAL_IO_MODULES.values() for m in members},
         key=len,
         reverse=True,
     )
     member_alt = "|".join(re.escape(m) for m in all_members)
+    env = _ModuleEnv(cleaned, member_alt)
     call_re = re.compile(
         _IDENT_L
         + r"(?:(?P<modpath>[A-Z][A-Za-z0-9_']*(?:\s*\.\s*[A-Z][A-Za-z0-9_']*)*)\s*\.\s*)?"
@@ -748,37 +843,46 @@ def _check_partial_io_modules(rel: Path, cleaned: str) -> list[str]:
         fn_pos = match.start("fn")
         if modpath is not None:
             path = tuple(p.strip() for p in modpath.split("."))
-            target = _resolve_module_target(path, match.start(), bindings, includes, opens)
-            for mod_name in _target_partial_io_modules(target, bindings, includes, opens):
-                members, _ = PARTIAL_IO_MODULES[mod_name]
-                if fn not in members:
-                    continue
-                clean_mod = ".".join(path)
-                ident = f"{clean_mod}.{fn}"
-                lineno = cleaned.count("\n", 0, fn_pos) + 1
-                errors.append(
-                    f"{rel}:{lineno}: calls forbidden I/O primitive `{ident}` inside deterministic core. "
-                    "Fix: remove I/O from ocam/src/ and return structured values instead."
-                )
-                break
+            target = env.resolve_target(path, match.start())
+            status = env.member_io_status(target, fn)
+            if status not in PARTIAL_IO_MODULES:
+                continue
+            clean_mod = ".".join(path)
+            ident = f"{clean_mod}.{fn}"
+            lineno = cleaned.count("\n", 0, fn_pos) + 1
+            errors.append(
+                f"{rel}:{lineno}: calls forbidden I/O primitive `{ident}` inside deterministic core. "
+                "Fix: remove I/O from ocam/src/ and return structured values instead."
+            )
         else:
+            if fn_pos in env.value_def_positions:
+                continue
             # Skip field projections or qualified accesses through unrelated expressions (e.g. x.printf).
             prev_idx = fn_pos - 1
             while prev_idx >= 0 and cleaned[prev_idx].isspace():
                 prev_idx -= 1
             if prev_idx >= 0 and cleaned[prev_idx] == ".":
                 continue
-            for mod_name, spans in open_spans.items():
-                members, _ = PARTIAL_IO_MODULES[mod_name]
-                if fn not in members:
-                    continue
-                if any(start <= fn_pos < end for start, end in spans):
-                    lineno = cleaned.count("\n", 0, fn_pos) + 1
-                    errors.append(
-                        f"{rel}:{lineno}: calls forbidden I/O primitive `{fn} (via opened {mod_name})` inside deterministic core. "
-                        "Fix: remove I/O from ocam/src/ and return structured values instead."
-                    )
-                    break
+            candidates: list[tuple[int, str]] = []
+            for v in env.value_defs:
+                if v.name == fn and v.scope_start <= fn_pos < v.scope_end:
+                    candidates.append((v.scope_start, "override"))
+            for op, target in env.open_targets:
+                if op.scope_start <= fn_pos < op.scope_end:
+                    status = env.member_io_status(target, fn)
+                    if status == "override":
+                        candidates.append((op.scope_start, "override"))
+                    elif status in PARTIAL_IO_MODULES and PARTIAL_IO_MODULES[status][1]:
+                        candidates.append((op.scope_start, status))
+            if not candidates:
+                continue
+            winner = max(candidates, key=lambda item: item[0])[1]
+            if winner in PARTIAL_IO_MODULES:
+                lineno = cleaned.count("\n", 0, fn_pos) + 1
+                errors.append(
+                    f"{rel}:{lineno}: calls forbidden I/O primitive `{fn} (via opened {winner})` inside deterministic core. "
+                    "Fix: remove I/O from ocam/src/ and return structured values instead."
+                )
     return errors
 
 
