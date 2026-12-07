@@ -4,15 +4,21 @@ on:
   push:
     paths:
       - ".github/workflows/tb_ocaml_ci.yml"
+      - ".github/workflows/tb_ocaml_coverage.yml"
       - "ocam/**"
       - "scripts/**"
+      - "doc/**"
       - "README.md"
+      - "CONTRIBUTING.md"
   pull_request:
     paths:
       - ".github/workflows/tb_ocaml_ci.yml"
+      - ".github/workflows/tb_ocaml_coverage.yml"
       - "ocam/**"
       - "scripts/**"
+      - "doc/**"
       - "README.md"
+      - "CONTRIBUTING.md"
 
 jobs:
   checks:
@@ -47,8 +53,14 @@ jobs:
         working-directory: .
         run: python3 scripts/check_result_codes.py
 
+      - name: Verify toolchain pins, CI opam-exec, and doc sync
+        working-directory: .
+        run: python3 scripts/check_toolchain_sync.py
+
       - name: Build
-        run: opam exec -- dune build
+        run: |
+          opam exec -- dune build
+          git diff --exit-code tigerbeetle_ocaml.opam
 
       - name: Run Dune runtest
         run: opam exec -- dune runtest
