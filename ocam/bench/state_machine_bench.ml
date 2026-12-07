@@ -1,83 +1,16 @@
 open Tigerbeetle_state_machine.State_machine
-
-let u128 = U128.of_int
-
-let account ?(history = false) id =
-  { id = u128 id
-  ; debits_pending = U128.zero
-  ; debits_posted = U128.zero
-  ; credits_pending = U128.zero
-  ; credits_posted = U128.zero
-  ; user_data_128 = U128.zero
-  ; user_data_64 = 0L
-  ; user_data_32 = 0l
-  ; ledger = 1l
-  ; code = 1
-  ; flags =
-      { linked = false
-      ; debits_must_not_exceed_credits = false
-      ; credits_must_not_exceed_debits = false
-      ; history
-      ; imported = false
-      ; closed = false
-      }
-  ; timestamp = 0L
-  }
-;;
-
-let flags
-  ?(linked = false)
-  ?(pending = false)
-  ?(post_pending_transfer = false)
-  ?(void_pending_transfer = false)
-  ()
-  =
-  { linked
-  ; pending
-  ; post_pending_transfer
-  ; void_pending_transfer
-  ; balancing_debit = false
-  ; balancing_credit = false
-  ; closing_debit = false
-  ; closing_credit = false
-  ; imported = false
-  }
-;;
-
-let transfer
-  ?(flags = flags ())
-  ?(pending_id = U128.zero)
-  ?(timeout = 0l)
-  ?(debit = 1)
-  ?(credit = 2)
-  id
-  =
-  { id = u128 id
-  ; debit_account_id = u128 debit
-  ; credit_account_id = u128 credit
-  ; amount = u128 1
-  ; pending_id
-  ; user_data_128 = U128.zero
-  ; user_data_64 = 0L
-  ; user_data_32 = 0l
-  ; timeout
-  ; ledger = 1l
-  ; code = 1
-  ; flags
-  ; timestamp = 0L
-  }
-;;
+open State_machine_builders
 
 let operations = 30_000
 let batch_size = 30
 let account_count = 100
 
-let accounts_setup ?history state =
+let accounts_setup ?(history = false) state =
   ignore
     (create_accounts
        state
        ~timestamp:1L
-       (List.init account_count (fun i -> account ?history (i + 1))))
+       (List.init account_count (fun i -> account ~history (i + 1))))
 ;;
 
 let batches make =
@@ -138,7 +71,7 @@ let posted_transfers () =
       let requests =
         batches (fun id ->
           let debit, credit = spread id in
-          transfer ~debit ~credit id)
+          transfer ~debit_account_id:debit ~credit_account_id:credit ~amount:1 id)
       in
       run_batches state ~first_timestamp:1_000L requests (fun state ~timestamp requests ->
         expect_created (create_transfers state ~timestamp requests) "posted");
@@ -156,7 +89,12 @@ let two_phase () =
       let pending =
         batches (fun id ->
           let debit, credit = spread id in
-          transfer ~debit ~credit ~flags:(flags ~pending:true ()) id)
+          transfer
+            ~debit_account_id:debit
+            ~credit_account_id:credit
+            ~amount:1
+            ~flags:(transfer_flags ~pending:true ())
+            id)
       in
       run_batches state ~first_timestamp:1_000L pending (fun state ~timestamp requests ->
         expect_created (create_transfers state ~timestamp requests) "pending");
@@ -167,17 +105,19 @@ let two_phase () =
           if id mod 2 = 0
           then
             transfer
-              ~debit
-              ~credit
+              ~debit_account_id:debit
+              ~credit_account_id:credit
+              ~amount:1
               ~pending_id
-              ~flags:(flags ~post_pending_transfer:true ())
+              ~flags:(transfer_flags ~post_pending_transfer:true ())
               (id + operations)
           else
             transfer
-              ~debit
-              ~credit
+              ~debit_account_id:debit
+              ~credit_account_id:credit
+              ~amount:1
               ~pending_id
-              ~flags:(flags ~void_pending_transfer:true ())
+              ~flags:(transfer_flags ~void_pending_transfer:true ())
               (id + operations))
       in
       run_batches
@@ -199,14 +139,19 @@ let linked_chains () =
         (create_transfers
            state
            ~timestamp:500L
-           (List.init 1_000 (fun i -> transfer ~debit:1 ~credit:2 (1_000_000 + i))));
+           (List.init 1_000 (fun i -> transfer ~amount:1 (1_000_000 + i))));
       state)
     ~run:(fun state ->
       let requests =
         batches (fun id ->
           let debit, credit = spread id in
           let linked = id mod batch_size <> 9 in
-          transfer ~debit ~credit ~flags:(flags ~linked ()) id)
+          transfer
+            ~debit_account_id:debit
+            ~credit_account_id:credit
+            ~amount:1
+            ~flags:(transfer_flags ~linked ())
+            id)
       in
       run_batches
         state
@@ -227,7 +172,7 @@ let failing_linked_chains () =
         (create_transfers
            state
            ~timestamp:500L
-           (List.init 1_000 (fun i -> transfer ~debit:1 ~credit:2 (1_000_000 + i))));
+           (List.init 1_000 (fun i -> transfer ~amount:1 (1_000_000 + i))));
       state)
     ~run:(fun state ->
       let requests =
@@ -235,8 +180,14 @@ let failing_linked_chains () =
           let debit, credit = spread id in
           let last = id mod batch_size = 9 in
           if last
-          then transfer ~debit ~credit:debit id
-          else transfer ~debit ~credit ~flags:(flags ~linked:true ()) id)
+          then transfer ~debit_account_id:debit ~credit_account_id:debit ~amount:1 id
+          else
+            transfer
+              ~debit_account_id:debit
+              ~credit_account_id:credit
+              ~amount:1
+              ~flags:(transfer_flags ~linked:true ())
+              id)
       in
       run_batches
         state
@@ -284,7 +235,7 @@ let queries () =
       let requests =
         batches (fun id ->
           let debit, credit = spread id in
-          transfer ~debit ~credit id)
+          transfer ~debit_account_id:debit ~credit_account_id:credit ~amount:1 id)
       in
       run_batches state ~first_timestamp:1_000L requests (fun state ~timestamp requests ->
         expect_created (create_transfers state ~timestamp requests) "populate");
@@ -313,7 +264,13 @@ let expiry () =
       let requests =
         batches (fun id ->
           let debit, credit = spread id in
-          transfer ~debit ~credit ~timeout:1l ~flags:(flags ~pending:true ()) id)
+          transfer
+            ~debit_account_id:debit
+            ~credit_account_id:credit
+            ~amount:1
+            ~timeout:1l
+            ~flags:(transfer_flags ~pending:true ())
+            id)
       in
       run_batches state ~first_timestamp:1_000L requests (fun state ~timestamp requests ->
         expect_created (create_transfers state ~timestamp requests) "pending");

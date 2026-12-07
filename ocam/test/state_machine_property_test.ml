@@ -1,72 +1,5 @@
 open Tigerbeetle_state_machine.State_machine
-
-let u128 = U128.of_int
-
-let account_flags () =
-  { linked = false
-  ; debits_must_not_exceed_credits = false
-  ; credits_must_not_exceed_debits = false
-  ; history = true
-  ; imported = false
-  ; closed = false
-  }
-;;
-
-let transfer_flags ?(linked = false) ?(pending = false) ?(post = false) ?(void = false) ()
-  =
-  { linked
-  ; pending
-  ; post_pending_transfer = post
-  ; void_pending_transfer = void
-  ; balancing_debit = false
-  ; balancing_credit = false
-  ; closing_debit = false
-  ; closing_credit = false
-  ; imported = false
-  }
-;;
-
-let account ?(user_data_64 = 0L) id =
-  { id = u128 id
-  ; debits_pending = U128.zero
-  ; debits_posted = U128.zero
-  ; credits_pending = U128.zero
-  ; credits_posted = U128.zero
-  ; user_data_128 = U128.zero
-  ; user_data_64
-  ; user_data_32 = 0l
-  ; ledger = 1l
-  ; code = 1
-  ; flags = account_flags ()
-  ; timestamp = 0L
-  }
-;;
-
-let transfer
-  ?(debit_account_id = 1)
-  ?(credit_account_id = 2)
-  ?(user_data_64 = 0L)
-  ?(flags = transfer_flags ())
-  ?(pending_id = U128.zero)
-  ?(timeout = 0l)
-  ~amount
-  id
-  =
-  { id = u128 id
-  ; debit_account_id = u128 debit_account_id
-  ; credit_account_id = u128 credit_account_id
-  ; amount = u128 amount
-  ; pending_id
-  ; user_data_128 = U128.zero
-  ; user_data_64
-  ; user_data_32 = 0l
-  ; timeout
-  ; ledger = 1l
-  ; code = 1
-  ; flags
-  ; timestamp = 0L
-  }
-;;
+open State_machine_builders
 
 let status_is expected result = result.status = expected
 
@@ -254,7 +187,7 @@ let pending_post_void_and_expiry =
              state
              ~timestamp:5L
              [ transfer
-                 ~flags:(transfer_flags ~post:true ())
+                 ~flags:(transfer_flags ~post_pending_transfer:true ())
                  ~pending_id:(u128 10)
                  ~amount:post_amount
                  20
@@ -266,7 +199,7 @@ let pending_post_void_and_expiry =
              state
              ~timestamp:6L
              [ transfer
-                 ~flags:(transfer_flags ~void:true ())
+                 ~flags:(transfer_flags ~void_pending_transfer:true ())
                  ~pending_id:(u128 11)
                  ~amount:0
                  21
@@ -279,7 +212,7 @@ let pending_post_void_and_expiry =
              state
              ~timestamp:1_000_000_005L
              [ transfer
-                 ~flags:(transfer_flags ~post:true ())
+                 ~flags:(transfer_flags ~post_pending_transfer:true ())
                  ~pending_id:(u128 12)
                  ~amount:expire_amount
                  22

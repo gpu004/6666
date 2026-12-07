@@ -1,3 +1,8 @@
+(library
+ (name state_machine_builders)
+ (modules state_machine_builders)
+ (libraries tigerbeetle_state_machine))
+
 (tests
  (names
   state_machine_test
@@ -5,4 +10,6 @@
   u128_test
   result_code_test
   timeline_test)
- (libraries tigerbeetle_state_machine qcheck))
+ (modules
+  (:standard \ state_machine_builders))
+ (libraries tigerbeetle_state_machine state_machine_builders qcheck))
